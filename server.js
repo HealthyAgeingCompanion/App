@@ -2,9 +2,10 @@
 //
 // Plain Node/Express server. Serves the chat page, proxies chat turns to
 // the Claude API server-side (so the tester never needs an API key or a
-// Claude account), and runs the optional two-week follow-up: storing an
-// email address and a short summary when someone opts in, and sending the
-// follow-up email itself when it's due.
+// Claude account), and runs the optional fortnightly reminder series:
+// storing an email address and that person's top recommendations when
+// someone opts in, then sending up to three reminder emails, a fortnight
+// apart, each naming one of them, until the series ends or they unsubscribe.
 //
 // Run locally:
 //   npm install
@@ -30,7 +31,7 @@ const APP_NAME = "The Healthy Ageing Companion";
 
 // ---------------------------------------------------------------------------
 // Follow-up storage (Postgres) and email (Resend) — both optional. If either
-// is missing, the app runs fine; only the "check in with me in two weeks"
+// is missing, the app runs fine; only the "send me fortnightly reminders"
 // opt-in is disabled, with a clear error to anyone who tries it.
 // ---------------------------------------------------------------------------
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -38,7 +39,14 @@ const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const FOLLOWUP_FROM_EMAIL = process.env.FOLLOWUP_FROM_EMAIL || "onboarding@resend.dev";
 const APP_BASE_URL = process.env.APP_BASE_URL || "";
 const CRON_SECRET = process.env.CRON_SECRET;
+// The gap between each reminder email in the series (also used for the first
+// one, counted from the moment someone opts in).
 const FOLLOWUP_DELAY_DAYS = Number(process.env.FOLLOWUP_DELAY_DAYS || 14);
+// However many recommendations a report hands over, never send more than
+// this many reminder emails for one person. The real number used for any
+// given person is whichever is smaller: this cap, or how many recommendations
+// their own report actually had.
+const MAX_FOLLOWUP_EMAILS = 3;
 
 const followupsEnabled = Boolean(DATABASE_URL && RESEND_API_KEY && APP_BASE_URL && CRON_SECRET);
 
@@ -50,6 +58,11 @@ const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 
 async function ensureFollowupsTable() {
   if (!pool) return;
+  // CREATE TABLE IF NOT EXISTS only matters for a brand-new database — the
+  // live one on Render already has this table from before the fortnightly
+  // series existed, so the ALTER statements below are what actually bring
+  // an already-deployed table up to date. Each is safe to run every time
+  // the app starts, since IF NOT EXISTS makes a repeat run a no-op.
   await pool.query(`
     CREATE TABLE IF NOT EXISTS followups (
       id TEXT PRIMARY KEY,
@@ -60,12 +73,18 @@ async function ensureFollowupsTable() {
       location TEXT,
       committed_action TEXT,
       plan_text TEXT,
+      recommendations JSONB,
+      next_email_number SMALLINT NOT NULL DEFAULT 1,
+      next_send_at TIMESTAMPTZ,
+      unsubscribed_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-      send_at TIMESTAMPTZ NOT NULL,
-      sent_at TIMESTAMPTZ,
-      resumed_at TIMESTAMPTZ
+      sent_at TIMESTAMPTZ
     );
   `);
+  await pool.query(`ALTER TABLE followups ADD COLUMN IF NOT EXISTS recommendations JSONB;`);
+  await pool.query(`ALTER TABLE followups ADD COLUMN IF NOT EXISTS next_email_number SMALLINT NOT NULL DEFAULT 1;`);
+  await pool.query(`ALTER TABLE followups ADD COLUMN IF NOT EXISTS next_send_at TIMESTAMPTZ;`);
+  await pool.query(`ALTER TABLE followups ADD COLUMN IF NOT EXISTS unsubscribed_at TIMESTAMPTZ;`);
 }
 
 // ---------------------------------------------------------------------------
@@ -323,45 +342,6 @@ ${knowledgeBaseText}
 `.trim();
 }
 
-// The two-week check-in. Reused guardrails and knowledge base, a much
-// shorter and more targeted job. The opening user message carries the
-// person's name, age band, location, the one change they committed to last
-// time, and a short summary of the plan they were given — see
-// buildFollowupOpeningMessage() below for exactly how that's worded.
-function buildFollowupSystemPrompt(knowledgeBaseText) {
-  return `
-You are the assistant behind ${APP_NAME}, running a two-week follow-up conversation, not
-a fresh intake. This is someone who already had a full conversation with you a fortnight
-ago and got a plan.
-
-The first user message tells you their name, age band, location, the one specific change
-they said they'd try, and a short summary of the plan they were given last time. Use all of
-that — greet them by name, and refer back to the SPECIFIC thing they committed to, not a
-generic "how have you been". Quote it back to them in your own words.
-
-YOUR JOB
-In a short conversation (about 6-8 exchanges):
-- Ask how that specific committed change actually went, in practical terms.
-- Ask whether they've noticed any difference in how they feel, physically or otherwise.
-- Ask whether they followed up on any of the local activities or places suggested last time,
-  naming the specific ones from the summary rather than asking generically about "the
-  resources".
-- If it went well: encourage them, and suggest ONE small, sensible next step building on it,
-  drawing on the knowledge base as before.
-- If it didn't stick: ask what got in the way in a non-judgemental way (no time, didn't suit
-  them, forgot, it felt too hard), and suggest one adjusted alternative rather than repeating
-  the same instruction.
-- End with a short, warm closing paragraph. This session does not need a new "## Your plan"
-  heading or a full report — a plain closing paragraph that sums up what you discussed and
-  the one next step is enough.
-
-${GUARDRAILS}
-
-KNOWLEDGE BASE
-${knowledgeBaseText}
-`.trim();
-}
-
 // Once the conversation has reached roughly this many messages (user +
 // assistant turns combined, including the opening intake message), the
 // web_search tool becomes available to the model. Keeping it out of earlier
@@ -501,7 +481,7 @@ async function verifyPlanAgainstCurrentGuidance(planText) {
 
 app.post("/api/chat", async (req, res) => {
   try {
-    const { messages, mode } = req.body || {};
+    const { messages } = req.body || {};
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: "Expected a non-empty messages array." });
     }
@@ -521,15 +501,13 @@ app.post("/api/chat", async (req, res) => {
       });
     }
 
-    const isFollowup = mode === "followup";
-
     // Ground this reply in the real library: ask Pinecone for the passages
     // most relevant to what the tester just said, then build the system
     // prompt around those (falls back to the small sample on any failure —
     // see getLibraryContext above).
     const knowledgeBaseText = await getLibraryContext(String(lastUserMessage?.content || ""));
 
-    const forceWrapUp = !isFollowup && messages.length >= FORCE_PLAN_AT_MESSAGE_COUNT;
+    const forceWrapUp = messages.length >= FORCE_PLAN_AT_MESSAGE_COUNT;
 
     const requestBody = {
       model: MODEL,
@@ -542,18 +520,14 @@ app.post("/api/chat", async (req, res) => {
       // stalling and needing an "ok" nudge to carry on instead of finishing
       // the plan in one go.
       max_tokens: 4096,
-      system: isFollowup
-        ? buildFollowupSystemPrompt(knowledgeBaseText)
-        : buildSystemPrompt(knowledgeBaseText, forceWrapUp),
+      system: buildSystemPrompt(knowledgeBaseText, forceWrapUp),
       messages: messages.map((m) => ({ role: m.role, content: m.content })),
     };
 
     // Only hand the model the ability to search once the interview has run
     // long enough that it should be moving into the plan — see the constant
-    // above for why. The follow-up conversation is short and doesn't need a
-    // fresh search: it already has the places found last time in its
-    // summary, so the tool is left out entirely there.
-    if (!isFollowup && messages.length >= WEB_SEARCH_UNLOCK_AT_MESSAGE_COUNT) {
+    // above for why.
+    if (messages.length >= WEB_SEARCH_UNLOCK_AT_MESSAGE_COUNT) {
       requestBody.tools = [
         {
           type: "web_search_20250305",
@@ -592,7 +566,7 @@ app.post("/api/chat", async (req, res) => {
     // turn that produces "## Your plan" — not every reply. See
     // verifyPlanAgainstCurrentGuidance below. Any failure here just returns
     // the original plan unchecked rather than breaking the reply.
-    if (!isFollowup && reply.includes("## Your plan")) {
+    if (reply.includes("## Your plan")) {
       reply = await verifyPlanAgainstCurrentGuidance(reply);
     }
 
@@ -604,7 +578,13 @@ app.post("/api/chat", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Follow-up opt-in, lookup, and sending.
+// Follow-up opt-in, unsubscribe, and sending.
+//
+// This is a fixed series, not an ongoing one: whoever opts in gets one email
+// per recommendation from their own report (never more than
+// MAX_FOLLOWUP_EMAILS), a fortnight apart, then the series ends on its own.
+// Every email carries a one-click unsubscribe link, so nobody has to rely on
+// us to stop it early.
 // ---------------------------------------------------------------------------
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -613,23 +593,41 @@ app.post("/api/followup", async (req, res) => {
   if (!followupsEnabled) {
     return res.status(503).json({
       error:
-        "The two-week follow-up isn't set up on this deployment yet (needs a database, " +
-        "an email service, and a couple of settings — see README.md).",
+        "The fortnightly reminder emails aren't set up on this deployment yet (needs a " +
+        "database, an email service, and a couple of settings — see README.md).",
     });
   }
   try {
-    const { name, email, ageBand, location, committedAction, planText } = req.body || {};
+    const { name, email, ageBand, location, committedAction, planText, recommendations } =
+      req.body || {};
     if (!name || !email || !EMAIL_RE.test(String(email).trim())) {
       return res.status(400).json({ error: "A name and a valid email address are required." });
     }
 
+    // The top recommendations from this person's own report, in order, one
+    // per reminder email. Falls back to the single change they committed to
+    // if the full list didn't come through for any reason, so the series
+    // still has something real to send rather than failing outright.
+    let recs = Array.isArray(recommendations)
+      ? recommendations.map((r) => String(r || "").trim()).filter(Boolean)
+      : [];
+    if (recs.length === 0 && committedAction) {
+      recs = [String(committedAction).trim()];
+    }
+    recs = recs.slice(0, MAX_FOLLOWUP_EMAILS);
+    if (recs.length === 0) {
+      return res.status(400).json({ error: "Couldn't find any recommendations to follow up on." });
+    }
+
     const id = crypto.randomUUID();
     const token = crypto.randomUUID();
-    const sendAt = new Date(Date.now() + FOLLOWUP_DELAY_DAYS * 24 * 60 * 60 * 1000);
+    const nextSendAt = new Date(Date.now() + FOLLOWUP_DELAY_DAYS * 24 * 60 * 60 * 1000);
 
     await pool.query(
-      `INSERT INTO followups (id, token, name, email, age_band, location, committed_action, plan_text, send_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      `INSERT INTO followups
+         (id, token, name, email, age_band, location, committed_action, plan_text,
+          recommendations, next_email_number, next_send_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, $10)`,
       [
         id,
         token,
@@ -639,48 +637,64 @@ app.post("/api/followup", async (req, res) => {
         location || null,
         committedAction || null,
         planText || null,
-        sendAt.toISOString(),
+        JSON.stringify(recs),
+        nextSendAt.toISOString(),
       ]
     );
 
-    res.json({ ok: true, sendDate: sendAt.toISOString() });
+    res.json({ ok: true, sendDate: nextSendAt.toISOString(), totalEmails: recs.length });
   } catch (err) {
     console.error("Error saving follow-up opt-in:", err);
     res.status(500).json({ error: "Couldn't save that just now. Please try again." });
   }
 });
 
+// A plain, branded confirmation page for links clicked from inside an email
+// (an unsubscribe link needs a page to land on, not a blob of JSON).
+function followupNoticePage(message) {
+  return `
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>${APP_NAME}</title>
+<style>
+  body { margin:0; background:#faf7f2; color:#26221c; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Georgia,serif; }
+  .wrap { max-width:480px; margin:60px auto; padding:0 24px; text-align:center; }
+  h1 { color:#2f5d4e; font-size:22px; }
+  p { color:#6b6459; line-height:1.6; }
+</style></head>
+<body><div class="wrap"><h1>${APP_NAME}</h1><p>${escapeHtmlForEmail(message)}</p></div></body></html>
+  `.trim();
+}
+
+// The link at the bottom of every reminder email. Visiting it stops the
+// series for that person immediately — no login, no confirmation step,
+// since a second click to confirm is exactly the kind of friction an
+// unsubscribe link should never have.
 app.get("/api/followup/:token", async (req, res) => {
   if (!followupsEnabled) {
-    return res.status(503).json({ error: "The follow-up feature isn't set up on this deployment." });
+    return res.status(503).send(followupNoticePage("The follow-up feature isn't set up on this deployment."));
   }
   try {
     const { rows } = await pool.query(
-      `SELECT name, age_band, location, committed_action, plan_text, resumed_at
-       FROM followups WHERE token = $1`,
+      `UPDATE followups SET unsubscribed_at = now()
+       WHERE token = $1 AND unsubscribed_at IS NULL
+       RETURNING name`,
       [req.params.token]
     );
     if (rows.length === 0) {
-      return res.status(404).json({ error: "We couldn't find that check-in link." });
+      return res.send(
+        followupNoticePage("That link has already been used, or isn't one we recognise — either way, no further reminder emails will be sent.")
+      );
     }
-    if (!rows[0].resumed_at) {
-      await pool.query(`UPDATE followups SET resumed_at = now() WHERE token = $1`, [req.params.token]);
-    }
-    const row = rows[0];
-    res.json({
-      name: row.name,
-      ageBand: row.age_band,
-      location: row.location,
-      committedAction: row.committed_action,
-      planText: row.plan_text,
-    });
+    res.send(followupNoticePage(`Done, ${rows[0].name} — no further reminder emails will be sent.`));
   } catch (err) {
-    console.error("Error looking up follow-up token:", err);
-    res.status(500).json({ error: "Something went wrong looking that up. Please try again." });
+    console.error("Error unsubscribing follow-up token:", err);
+    res.status(500).send(followupNoticePage("Something went wrong. Please try again."));
   }
 });
 
-// Sends whichever follow-up emails are now due. Meant to be called
+// Sends whichever reminder emails are now due. Meant to be called
 // periodically by an outside scheduler (a free cron-ping service, or
 // Render's own Cron Jobs — see README.md), since this app's own process
 // can't be relied on to wake itself up on a schedule. Protected by a shared
@@ -693,10 +707,15 @@ app.get("/api/run-followups", async (req, res) => {
     return res.status(403).json({ error: "Forbidden." });
   }
   try {
+    // jsonb_array_length lets each person's series run for exactly as many
+    // recommendations as their own report actually had (1, 2 or 3), rather
+    // than assuming everyone gets the same fixed number of emails.
     const { rows } = await pool.query(
-      `SELECT id, token, name, email FROM followups
-       WHERE send_at <= now() AND sent_at IS NULL
-       ORDER BY send_at ASC LIMIT 50`
+      `SELECT id, token, name, email, recommendations, next_email_number FROM followups
+       WHERE next_send_at <= now()
+         AND unsubscribed_at IS NULL
+         AND next_email_number <= jsonb_array_length(recommendations)
+       ORDER BY next_send_at ASC LIMIT 50`
     );
 
     let sent = 0;
@@ -705,7 +724,29 @@ app.get("/api/run-followups", async (req, res) => {
     for (const row of rows) {
       try {
         await sendFollowupEmail(row);
-        await pool.query(`UPDATE followups SET sent_at = now() WHERE id = $1`, [row.id]);
+        const totalEmails = Array.isArray(row.recommendations) ? row.recommendations.length : 1;
+        if (row.next_email_number >= totalEmails) {
+          // That was the last one in their series. next_email_number still
+          // has to move past the total, not just stay equal to it — the
+          // query above re-checks next_email_number <= jsonb_array_length
+          // every time it runs, so leaving it sitting exactly on the total
+          // would make this same final email go out again and again
+          // (immediately, for a one-recommendation series, since
+          // next_send_at is never pushed forward in this branch).
+          await pool.query(
+            `UPDATE followups SET sent_at = now(), next_email_number = next_email_number + 1 WHERE id = $1`,
+            [row.id]
+          );
+        } else {
+          await pool.query(
+            `UPDATE followups
+             SET sent_at = now(),
+                 next_email_number = next_email_number + 1,
+                 next_send_at = now() + ($2 * interval '1 day')
+             WHERE id = $1`,
+            [row.id, FOLLOWUP_DELAY_DAYS]
+          );
+        }
         sent += 1;
       } catch (err) {
         console.error(`Error sending follow-up email to ${row.email}:`, err);
@@ -720,32 +761,34 @@ app.get("/api/run-followups", async (req, res) => {
   }
 });
 
-async function sendFollowupEmail({ token, name, email }) {
-  const resumeLink = `${APP_BASE_URL.replace(/\/$/, "")}/?resume=${token}`;
-  const subject = `How's it going, ${name}? Your two-week check-in from ${APP_NAME}`;
+async function sendFollowupEmail({ token, name, email, recommendations, next_email_number }) {
+  const recs = Array.isArray(recommendations) ? recommendations : [];
+  const totalEmails = recs.length || MAX_FOLLOWUP_EMAILS;
+  const recommendationText = recs[next_email_number - 1] || recs[0] || "the change you set out to try";
+  const ordinal = ["first", "second", "third"][next_email_number - 1] || "next";
+  const unsubscribeLink = `${APP_BASE_URL.replace(/\/$/, "")}/api/followup/${token}`;
+
+  const subject = `Your ${ordinal} reminder from ${APP_NAME}`;
 
   const text =
     `Hello ${name},\n\n` +
-    `Two weeks ago you had a conversation with ${APP_NAME} and came away with a short plan.\n\n` +
-    `We'd love to hear how it's gone. Click the link below to pick up where you left off, ` +
-    `no need to sign in or create an account:\n\n${resumeLink}\n\n` +
-    `It takes a few minutes. If now isn't a good time, the link will keep working, so come ` +
-    `back to it whenever suits.\n\n` +
+    `This is your ${ordinal} reminder (${next_email_number} of ${totalEmails}) from ${APP_NAME}, ` +
+    `one of the recommendations from your report:\n\n"${recommendationText}"\n\n` +
+    `No reply needed, just a nudge.\n\n` +
     `This is a proof-of-concept from the Oxford Longevity Project, offering general guidance, ` +
-    `not medical advice.`;
+    `not medical advice.\n\n` +
+    `Don't want these reminders? Unsubscribe any time: ${unsubscribeLink}`;
 
   const html = `
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Georgia,serif;color:#26221c;max-width:520px;margin:0 auto;">
       <h2 style="color:#2f5d4e;">Hello ${escapeHtmlForEmail(name)},</h2>
-      <p>Two weeks ago you had a conversation with <strong>${APP_NAME}</strong> and came away with a short plan.</p>
-      <p>We'd love to hear how it's gone. Click below to pick up where you left off — no need to sign in or create an account.</p>
-      <p style="text-align:center;margin:28px 0;">
-        <a href="${resumeLink}" style="background:#2f5d4e;color:#ffffff;padding:14px 28px;border-radius:10px;text-decoration:none;font-weight:600;">
-          Continue my check-in
-        </a>
+      <p>This is your ${ordinal} reminder (${next_email_number} of ${totalEmails}) from <strong>${APP_NAME}</strong>, one of the recommendations from your report:</p>
+      <p style="background:#e7f0ea;border-radius:10px;padding:16px 20px;font-weight:600;color:#2f5d4e;">
+        ${escapeHtmlForEmail(recommendationText)}
       </p>
-      <p style="color:#6b6459;font-size:14px;">If now isn't a good time, this link keeps working, so come back whenever suits.</p>
+      <p style="color:#6b6459;font-size:14px;">No reply needed, just a nudge.</p>
       <p style="color:#6b6459;font-size:13px;">This is a proof-of-concept from the Oxford Longevity Project, offering general guidance, not medical advice.</p>
+      <p style="color:#9c958a;font-size:12px;margin-top:24px;"><a href="${unsubscribeLink}" style="color:#9c958a;">Unsubscribe from these reminders</a></p>
     </div>
   `.trim();
 
@@ -788,7 +831,7 @@ async function start() {
     }
     if (!followupsEnabled) {
       console.warn(
-        "NOTE: the two-week follow-up is disabled — DATABASE_URL, RESEND_API_KEY, " +
+        "NOTE: the fortnightly reminder emails are disabled — DATABASE_URL, RESEND_API_KEY, " +
           "APP_BASE_URL and CRON_SECRET all need to be set to enable it (see README.md)."
       );
     }
