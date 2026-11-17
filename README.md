@@ -21,26 +21,25 @@ recommends two or three activities suited to what the person told it and
 searches the web for real, current local places or groups offering them;
 generates a properly styled downloadable report matching the app's own look;
 lets the person pick the one change they're actually going to commit to out
-of the 3-4 suggested; and, if they choose to, follows up by email two weeks
-later with a link back into a short check-in conversation that remembers
-their committed action and what they were told last time. No account or
-password needed to use that link.
+of the 3-4 suggested; and, if they choose to, gets a short reminder email
+every two weeks, one per recommendation from their own report, until the
+series runs out. No account or password needed, and every reminder email
+carries its own one-click unsubscribe link.
 
 **On the follow-up and the privacy line specifically:** the app never stores
 what someone actually says in a conversation. If, and only if, someone
-opts into the two-week check-in, the app keeps their email address and a
-short summary of that day's plan (the changes suggested, not the whole
-conversation), purely so it can find them again and give the follow-up
-conversation something to work from. That's a genuine change from "nothing
-identifiable stored anywhere" to "nothing stored, unless someone explicitly
-asks for the follow-up, in which case we keep the minimum needed to run it."
-The in-app notice says this plainly to testers before they start.
+opts into the reminder emails, the app keeps their email address and the
+handful of recommendations from that day's report (not the whole
+conversation), purely so it has something to remind them of. That's a
+genuine change from "nothing identifiable stored anywhere" to "nothing
+stored, unless someone explicitly opts in, in which case we keep the
+minimum needed to run it." The in-app notice says this plainly to testers
+before they start.
 
 The guardrails (no diagnosis, no medication advice, a red-flag safety net
 that bypasses the AI entirely for anything urgent, and the web search being
 usable only for finding local activities, never for anything medical) are
-already wired in and tested, in both the first conversation and the
-follow-up — see "What's been tested" below.
+already wired in and tested — see "What's been tested" below.
 
 ## Before you do anything: get an API key
 
@@ -61,10 +60,10 @@ searches, and each conversation uses at most 4), on top of the usual
 per-conversation cost, so the numbers in the previous section still hold:
 a few pence per full conversation, even with the search included.
 
-Note: the two-week follow-up feature needs a real Postgres database (see
-"Setting up the two-week follow-up" further down), which Render provides
-built in and Replit doesn't. If you want that feature, Render is the
-simpler path overall; Replit still works fine for everything else.
+Note: the fortnightly reminder emails need a real Postgres database (see
+"Setting up the fortnightly reminder emails" further down), which Render
+provides built in and Replit doesn't. If you want that feature, Render is
+the simpler path overall; Replit still works fine for everything else.
 
 ## Easiest way to get this online: Replit (no coding, no git)
 
@@ -98,22 +97,26 @@ simpler path overall; Replit still works fine for everything else.
 6. Render's free tier also sleeps after inactivity; their cheapest paid tier
    (a few pounds a month) keeps it always on, worth it once the trial is live.
 
-## Setting up the two-week follow-up (optional)
+## Setting up the fortnightly reminder emails (optional)
 
-The app works fine without this section — the follow-up opt-in just won't
-appear as an option if these aren't set. Come back to this once the core app
-is live and tested if you'd rather do it in two steps.
+The app works fine without this section — the opt-in just won't appear as
+an option if these aren't set. Come back to this once the core app is live
+and tested if you'd rather do it in two steps.
 
-Four things are needed: a database to hold pending follow-ups, an email
-service to send them, a shared secret so only you can trigger sending, and
-the app's own public address so the email can link back to it.
+Each person who opts in gets up to three reminder emails, a fortnight
+apart, one per recommendation from their own report, then the series ends
+on its own. Four things are needed: a database to hold who's opted in and
+what their recommendations were, an email service to send the reminders, a
+shared secret so only you can trigger sending, and the app's own public
+address so each email's unsubscribe link can point back to it.
 
 **1. A database.** On Render, open your web service, then "New +" →
-"PostgreSQL" (the free tier is enough for a trial). Once it's created, Render
-shows a "Internal Database URL" — copy it, then add it to your web service's
-Environment tab as `DATABASE_URL`. The app creates the table it needs on its
-own the first time it starts with this set; you don't need to run any SQL
-yourself.
+"PostgreSQL" (the free tier is enough for a trial, though it expires after
+30 days — the paid tier, about $6 a month, is worth it once this runs for a
+while). Once it's created, Render shows an "Internal Database URL" — copy
+it, then add it to your web service's Environment tab as `DATABASE_URL`.
+The app creates and updates the table it needs on its own each time it
+starts with this set; you don't need to run any SQL yourself.
 
 **2. An email service (Resend).**
 
@@ -132,35 +135,37 @@ yourself.
 **3. A shared secret.** Make up any long random string yourself (a password
 manager's "generate password" button works well) and add it to Render's
 Environment tab as `CRON_SECRET`. This stops anyone else from being able to
-trigger follow-up emails just by finding the URL.
+trigger reminder emails just by finding the URL.
 
 **4. The app's own address.** Add `APP_BASE_URL` set to whatever your Render
 URL actually is, e.g. `https://healthy-ageing-demo.onrender.com` — no
-trailing slash. This is what gets used to build the link inside the
-follow-up email.
+trailing slash. This is what gets used to build the unsubscribe link inside
+each reminder email.
 
 **5. Actually sending the emails on schedule.** The app checks for and sends
-due follow-ups when something calls `/api/run-followups?secret=<your CRON_SECRET>`
+due reminders when something calls `/api/run-followups?secret=<your CRON_SECRET>`
 — it doesn't do this on a timer by itself, because a free Render web service
 can go to sleep between visits, and a sleeping app can't wake itself up on a
 schedule. The simplest fix, and the one this also happens to solve the
 "sleeping" problem for: go to <https://cron-job.org>, sign up free, and
 create a job that requests that URL every 30 minutes. That single free
-account does two jobs at once — it triggers the follow-up check, and the
+account does two jobs at once — it triggers the reminder check, and the
 regular traffic keeps the app from falling asleep in the first place.
 (Render's own "Cron Jobs" feature is an alternative if you'd rather keep
 everything inside Render, though it's a paid feature on most plans.)
 
 Once all five are in place, restart the web service (Render does this
-automatically after an environment variable change) and the follow-up
-opt-in will start working.
+automatically after an environment variable change) and the reminder
+opt-in will start working. Each person's series runs for as many
+recommendations as their own report gave them, up to three, then stops on
+its own — nothing to monitor or turn off by hand.
 
 ## Running it on your own machine first (optional, to see it work)
 
 If you want to see it running before putting it online:
 
 1. Install Node.js from <https://nodejs.org> if you don't have it.
-2. Install PostgreSQL locally if you want to test the follow-up feature too
+2. Install PostgreSQL locally if you want to test the reminder emails too
    (optional — the app runs fine without it, just with that feature off).
 3. Open a terminal in this folder.
 4. Run `npm install`
@@ -186,43 +191,46 @@ needing a real Anthropic key or a real Resend account:
   each of the 3-4 suggested changes as its own choice, and falls back
   gracefully (skipping straight to the follow-up question) if a reply is
   ever shaped in a way that step can't parse.
-- The follow-up opt-in rejects an invalid email address before it ever
+- The reminder opt-in rejects an invalid email address before it ever
   reaches the server, and a valid one actually creates a real record in the
-  database with the right send-in-two-weeks date, confirmed by checking the
-  database directly, not just the on-screen message.
-- The two-week resume link works end to end against that real record: the
-  intake form is skipped entirely, and the opening message to the AI
-  correctly carries the person's name, location and the specific change they
-  committed to.
-- An unrecognised or expired resume link fails gracefully with a plain
-  explanation and a normal start screen, rather than breaking.
+  database, with the full list of recommendations stored and the right
+  first-send date, confirmed by checking the database directly, not just the
+  on-screen message. Capped at three recommendations even if more came
+  through, and falls back to the one committed change if the full list
+  didn't come through at all, so the opt-in still works either way.
+- The unsubscribe link works end to end against a real record: the first
+  click marks it unsubscribed and shows a plain confirmation page, and a
+  second click on the same link says so rather than erroring.
 - The scheduled-sending endpoint correctly refuses anyone who doesn't have
-  the right secret, and correctly handles a real send failure (tested by
-  deliberately using a bad Resend key) without crashing or wrongly marking
-  the follow-up as sent.
+  the right secret, correctly handles a real send failure (tested by
+  deliberately using a bad Resend key) without crashing or wrongly
+  advancing anyone's place in the series, and, for a genuinely successful
+  send, correctly moves a mid-series person on to their next email two
+  weeks later while permanently retiring anyone on their last one — so a
+  short, one-recommendation series stops after a single email rather than
+  repeating.
 - The downloadable report carries the new branding and the "worth sharing
   this" line, styled the same as the rest of the app.
 - If the formatting library can't load for any reason (a slow or blocked
   connection), the chat still shows plain readable text instead of breaking.
 - A message containing a red-flag phrase (chest pain, thoughts of self-harm,
   and similar) is caught by the server's own safety net and gets an
-  immediate "contact your GP / 999 / Samaritans" response, in both the first
-  conversation and the follow-up — this check runs before the AI is even
-  called, so it can't be talked out of it.
+  immediate "contact your GP / 999 / Samaritans" response — this check runs
+  before the AI is even called, so it can't be talked out of it.
 - A normal chat request fails with a clear, readable error if no API key is
   configured yet, rather than crashing silently.
 - Malformed requests are rejected cleanly.
 
 What I have not been able to test end-to-end: a real conversation with
-Claude, since that needs your own API key; a real email actually arriving in
-an inbox, since that needs your own Resend account; and what the web search
-actually turns up for a real town, since that depends on what's genuinely
-out there. Once you've got the app running (Replit or locally), have a full
-conversation yourself first — try a normal run through to the plan, pick a
-change, opt into the follow-up with your own email and check it actually
-arrives, check the local suggestions it finds for your own area are
-sensible, try mentioning a minor ailment, and try one of the red-flag
-phrases above — before anyone in the trial group sees it.
+Claude, since that needs your own API key; a real reminder email actually
+arriving in an inbox, since that needs your own Resend account; and what the
+web search actually turns up for a real town, since that depends on what's
+genuinely out there. Once you've got the app running (Replit or locally),
+have a full conversation yourself first — try a normal run through to the
+plan, pick a change, opt into the reminder emails with your own email and
+check the first one actually arrives, check the local suggestions it finds
+for your own area are sensible, try mentioning a minor ailment, and try one
+of the red-flag phrases above — before anyone in the trial group sees it.
 
 ## What this doesn't do yet (by design, for this POC)
 
@@ -237,10 +245,10 @@ phrases above — before anyone in the trial group sees it.
 - The local search can only find what's genuinely findable online. Smaller
   clubs and informal groups without a web presence won't turn up — worth
   telling testers that "nothing found" doesn't mean nothing exists locally.
-- The two-week resume link can be used more than once, and doesn't expire.
-  Fine for a small trial; worth revisiting if this goes further.
-- No day-3/4 early nudge — deliberately left out of this pass so the
-  two-week piece could be built and tested properly first. Straightforward
+- The reminder series is fixed at one email per recommendation, a fortnight
+  apart, then it stops. No way for someone to ask for it to run longer, pause
+  it, or get a mid-series summary — straightforward to add later if worth it.
+- No day-3/4 early nudge — deliberately left out of this pass. Straightforward
   to add the same way if you want it after seeing this version working.
 - No anonymised social-proof nudge ("plenty of people are trying more
   walking") from the brainstorm — that needs the population-level reporting
