@@ -327,8 +327,8 @@
   </div>
 
   <div id="followupStep" class="step-panel" style="display:none;">
-    <h2>Want a check-in in two weeks?</h2>
-    <p class="step-sub">We'll email you a link back to a short follow-up conversation. No account, no password.</p>
+    <h2>Want fortnightly reminders of your top recommendations?</h2>
+    <p class="step-sub">We'll email you one of your recommendations every two weeks, as a nudge, until we've been through all of them. Unsubscribe any time, no account, no password.</p>
     <div class="field">
       <label for="followupEmailInput">Your email address</label>
       <input id="followupEmailInput" type="email" autocomplete="email" placeholder="you@example.com" />
@@ -336,7 +336,7 @@
     <div class="field-error" id="followupError">Please enter a valid email address.</div>
     <div class="followup-confirm" id="followupConfirm" style="display:none;"></div>
     <div class="step-panel-actions">
-      <button id="followupYesBtn">Yes, email me in two weeks</button>
+      <button id="followupYesBtn">Yes, send me reminders</button>
       <button id="followupNoBtn" class="secondary" style="margin-top:10px;">No thanks</button>
     </div>
   </div>
@@ -395,7 +395,7 @@
   let testerAgeBand = "";
   let testerLocation = "";
   let committedActionText = "";
-  let currentMode = "first"; // "first" or "followup"
+  let lastRecommendations = [];
   let sending = false;
 
   function escapeHtml(text) {
@@ -486,7 +486,7 @@
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ messages, mode: currentMode === "followup" ? "followup" : "first" }),
+        body: JSON.stringify({ messages }),
       });
       const data = await res.json();
       typingEl.remove();
@@ -509,13 +509,11 @@
       addBubble("assistant", data.reply);
       messages.push({ role: "assistant", content: data.reply });
 
-      if (currentMode === "first") {
-        const plan = extractPlan(data.reply);
-        if (plan) {
-          lastPlanMarkdown = plan;
-          inputBar.style.display = "none";
-          showCommitOrFollowup();
-        }
+      const plan = extractPlan(data.reply);
+      if (plan) {
+        lastPlanMarkdown = plan;
+        inputBar.style.display = "none";
+        showCommitOrFollowup();
       }
     } catch (err) {
       typingEl.remove();
@@ -543,6 +541,7 @@
 
   function showCommitOrFollowup() {
     const changes = extractChanges(lastPlanMarkdown);
+    lastRecommendations = changes.slice(0, 3);
     if (changes.length > 0) {
       commitChoices.innerHTML = "";
       changes.forEach((changeText) => {
@@ -615,7 +614,6 @@
     testerName = name;
     testerAgeBand = ageBand;
     testerLocation = location;
-    currentMode = "first";
 
     startScreen.style.display = "none";
     inputBar.style.display = "flex";
@@ -661,6 +659,7 @@
           location: testerLocation,
           committedAction: committedActionText,
           planText: lastPlanMarkdown,
+          recommendations: lastRecommendations,
         }),
       });
       const data = await res.json();
@@ -673,7 +672,10 @@
       const sendDate = new Date(data.sendDate).toLocaleDateString("en-GB", {
         day: "numeric", month: "long",
       });
-      followupConfirm.textContent = "Thank you — we'll email you on " + sendDate + ".";
+      const total = data.totalEmails || 1;
+      followupConfirm.textContent =
+        "Thank you — your first reminder arrives on " + sendDate +
+        (total > 1 ? ", with " + (total - 1) + " more a fortnight apart after that." : ".");
       followupConfirm.style.display = "block";
       followupYesBtn.style.display = "none";
       followupNoBtn.style.display = "none";
@@ -757,7 +759,7 @@
     testerAgeBand = "";
     testerLocation = "";
     committedActionText = "";
-    currentMode = "first";
+    lastRecommendations = [];
     chatEl.innerHTML = "";
     planActions.style.display = "none";
     commitStep.style.display = "none";
@@ -776,73 +778,9 @@
     weightInput.value = "";
     formError.style.display = "none";
     startScreen.style.display = "block";
-    // Drop the ?resume=... param so "start again" doesn't re-trigger it.
-    if (window.history && window.history.replaceState) {
-      window.history.replaceState({}, "", window.location.pathname);
-    }
   }
 
   restartBtn.addEventListener("click", resetToStart);
-
-  // ---- Two-week resume flow: ?resume=<token> in the URL ----
-  function tryResumeFromLink() {
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get("resume");
-    if (!token) return;
-
-    startScreen.style.display = "none";
-    const loadingEl = addBubble("system-note", "Finding your previous conversation…");
-
-    fetch("/api/followup/" + encodeURIComponent(token))
-      .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
-      .then(({ ok, data }) => {
-        loadingEl.remove();
-        if (!ok) {
-          addBubble(
-            "system-note",
-            "We couldn't find that check-in link — it may have expired or already been used. " +
-              "You can start a fresh conversation below instead."
-          );
-          startScreen.style.display = "block";
-          return;
-        }
-        currentMode = "followup";
-        testerName = data.name || "";
-        testerAgeBand = data.ageBand || "";
-        testerLocation = data.location || "";
-        committedActionText = data.committedAction || "";
-
-        const summary = data.planText
-          ? "Here is a summary of what I was given then:\n\n" + data.planText + "\n\n"
-          : "";
-        const committedClause = committedActionText
-          ? "I committed to trying: \"" + committedActionText + "\". "
-          : "";
-
-        inputBar.style.display = "flex";
-        messages = [
-          {
-            role: "user",
-            content:
-              "I'm " + testerName + ", picking up our two-week check-in. Last time, based near " +
-              testerLocation + " (age band " + testerAgeBand + "). " + committedClause + summary +
-              "Please start the check-in now, greet me by name, and ask how that specific thing went.",
-          },
-        ];
-        sendToServer();
-      })
-      .catch(() => {
-        loadingEl.remove();
-        addBubble(
-          "system-note",
-          "Couldn't reach the server to find your previous conversation. You can start a fresh " +
-            "conversation below instead."
-        );
-        startScreen.style.display = "block";
-      });
-  }
-
-  tryResumeFromLink();
 })();
 </script>
 </body>
