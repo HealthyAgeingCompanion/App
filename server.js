@@ -359,7 +359,7 @@ async function searchLibraryInPostgres(terms, looseText) {
         SELECT c.id, (SELECT count(*) FROM unnest(q.qs) AS x WHERE c.tsv @@ x) AS matched
         FROM library_chunks c, q
         WHERE c.tsv @@ q.anyq
-        ORDER BY matched DESC
+        ORDER BY matched DESC, ts_rank(c.tsv, q.anyq, 32) DESC
         LIMIT 400
       ),
       hits AS (
@@ -367,9 +367,32 @@ async function searchLibraryInPostgres(terms, looseText) {
                cand.matched + ts_rank_cd(c.tsv, q.anyq, 32) AS score
         FROM cand JOIN library_chunks c ON c.id = cand.id, q
       ),
-      ranked AS (
-        SELECT *, row_number() OVER (PARTITION BY doc ORDER BY score DESC, id) AS per_doc
+      -- The library holds some documents twice, in different folders. First
+      -- drop passages whose text is identical, then treat documents with the
+      -- same name (ignoring leading numbering and a trailing "(2)") as one
+      -- document, so a duplicate can't take up extra result slots.
+      dedup AS (
+        SELECT DISTINCT ON (md5(body)) *
         FROM hits
+        ORDER BY md5(body), score DESC, id
+      ),
+      keyed AS (
+        SELECT *,
+               coalesce(
+                 nullif(
+                   regexp_replace(
+                     regexp_replace(lower(coalesce(title, doc)), '^[0-9[:space:]._-]+', ''),
+                     '[[:space:]._-]*[(][0-9]+[)][[:space:]]*$', ''
+                   ),
+                   ''
+                 ),
+                 doc
+               ) AS doc_key
+        FROM dedup
+      ),
+      ranked AS (
+        SELECT *, row_number() OVER (PARTITION BY doc_key ORDER BY score DESC, id) AS per_doc
+        FROM keyed
       )
       SELECT doc, title, source, body, score
       FROM ranked
