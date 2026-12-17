@@ -26,7 +26,7 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.ANTHROPIC_API_KEY;
-const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5-20250929";
+const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
 const APP_NAME = "The Healthy Ageing Companion";
 
 // ---------------------------------------------------------------------------
@@ -85,6 +85,23 @@ async function ensureFollowupsTable() {
   await pool.query(`ALTER TABLE followups ADD COLUMN IF NOT EXISTS next_email_number SMALLINT NOT NULL DEFAULT 1;`);
   await pool.query(`ALTER TABLE followups ADD COLUMN IF NOT EXISTS next_send_at TIMESTAMPTZ;`);
   await pool.query(`ALTER TABLE followups ADD COLUMN IF NOT EXISTS unsubscribed_at TIMESTAMPTZ;`);
+
+  // The live table still carries columns from the original one-email design
+  // (for example send_at) that were created as NOT NULL. The sign-up code no
+  // longer fills them, so every opt-in was rejected by the database. Relax
+  // NOT NULL on any column the sign-up doesn't supply and that has no
+  // default. Safe to run on every start: a clean table has nothing to relax.
+  const { rows: strictCols } = await pool.query(`
+    SELECT column_name FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'followups'
+      AND is_nullable = 'NO' AND column_default IS NULL
+      AND column_name NOT IN ('id', 'token', 'name', 'email')
+  `);
+  for (const { column_name } of strictCols) {
+    const safeName = '"' + String(column_name).replace(/"/g, '""') + '"';
+    await pool.query(`ALTER TABLE followups ALTER COLUMN ${safeName} DROP NOT NULL;`);
+    console.log(`[followups] relaxed NOT NULL on legacy column ${column_name}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -138,7 +155,11 @@ Tone: encouraging, plain-spoken, never intimidating. Meet people exactly where t
 // the model can name it. Never throws — on any failure it logs the problem
 // and returns the fallback sample instead, so a Pinecone hiccup degrades the
 // reply rather than breaking the conversation.
-async function getLibraryContext(query) {
+async function getLibraryContext(query, previousAssistantText) {
+  if (query && String(query).trim()) {
+    const fromPostgres = await getPostgresLibraryContext(String(query), previousAssistantText || "");
+    if (fromPostgres) return fromPostgres;
+  }
   if (!PINECONE_API_KEY || !query || !String(query).trim()) {
     console.log("[library] no API key or empty query — using FALLBACK sample, not the real library");
     return FALLBACK_KNOWLEDGE_BASE;
@@ -192,6 +213,399 @@ async function getLibraryContext(query) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// LIBRARY IN OUR OWN DATABASE (Postgres full-text search)
+//
+// The library can also live in the same Postgres database the follow-up
+// emails use, in a table called library_chunks: every document cut into
+// passages of roughly 260 words, each searchable by Postgres's built-in text
+// search. No outside search service, no extra monthly fee.
+//
+// Order of preference for every reply:
+//   1. library_chunks in Postgres, if it has been loaded
+//   2. Pinecone, if a working key is set (kept so we can switch back later)
+//   3. the small fallback sample above
+//
+// The table is filled from the private page at /admin/library, which needs
+// the admin secret (LIBRARY_ADMIN_SECRET, or CRON_SECRET if that isn't set).
+// Nothing here ever hands raw library text to a visitor: passages only go
+// into the prompt for the model.
+// ---------------------------------------------------------------------------
+const LIBRARY_ADMIN_SECRET = process.env.LIBRARY_ADMIN_SECRET || CRON_SECRET;
+const LIBRARY_QUERY_MODEL = process.env.LIBRARY_QUERY_MODEL || "claude-haiku-5-5";
+const LIBRARY_TOP_K = 8;
+let libraryChunkCount = 0;
+
+async function ensureLibraryTable() {
+  if (!pool) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS library_chunks (
+      id BIGSERIAL PRIMARY KEY,
+      doc TEXT NOT NULL,
+      category TEXT,
+      title TEXT,
+      source TEXT,
+      chunk_no INT,
+      body TEXT NOT NULL,
+      tsv tsvector GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+        to_tsvector('english', body)
+      ) STORED
+    );
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS library_chunks_tsv_idx ON library_chunks USING GIN (tsv);`);
+  await refreshLibraryCount();
+}
+
+async function refreshLibraryCount() {
+  if (!pool) return 0;
+  const { rows } = await pool.query(`SELECT count(*)::int AS n FROM library_chunks`);
+  libraryChunkCount = rows[0].n;
+  console.log(`[library] Postgres library holds ${libraryChunkCount} passage(s)`);
+  return libraryChunkCount;
+}
+
+// People answer the interview in everyday words ("a bit wobbly on the
+// stairs"), while the library says "balance" and "falls risk". Word search
+// only matches words, so a small, fast model first turns the latest exchange
+// into the terms the literature would use. On any failure we fall back to
+// the person's own words, which still works, only less well.
+async function buildSearchTerms(userText, assistantText) {
+  if (!API_KEY) return null;
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const r = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": API_KEY,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: LIBRARY_QUERY_MODEL,
+        max_tokens: 200,
+        system:
+          "You write search terms for a library of healthy-ageing research and guidance. " +
+          "Given the latest exchange from an interview with an older adult, reply with a JSON " +
+          "array of 5 to 8 short search terms (1 to 3 words each) that relevant documents would " +
+          "contain. Use the vocabulary of health literature (for example: balance, falls " +
+          "prevention, sarcopenia, resistance training, sleep hygiene, loneliness, social " +
+          "isolation, cognitive reserve). Cover the topic the person raised, not the small talk. " +
+          "Reply with the JSON array only.",
+        messages: [
+          {
+            role: "user",
+            content:
+              (assistantText ? `Interviewer asked: ${String(assistantText).slice(-800)}\n\n` : "") +
+              `Person replied: ${String(userText).slice(0, 1500)}`,
+          },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!r.ok) {
+      console.error("[library] search-terms call failed:", r.status, (await r.text()).slice(0, 300));
+      return null;
+    }
+    const data = await r.json();
+    const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+    const m = text.match(/\[[\s\S]*\]/);
+    if (!m) return null;
+    const terms = JSON.parse(m[0])
+      .map((t) => String(t || "").trim().slice(0, 60))
+      .filter(Boolean)
+      .slice(0, 8);
+    return terms.length ? terms : null;
+  } catch (err) {
+    console.error("[library] search-terms call threw:", err.message || err);
+    return null;
+  }
+}
+
+// Runs the search. `terms` is a list of short phrases; a passage matches if
+// it contains any one of them (words of a phrase next to each other), and
+// passages matching more of them, more often, rank higher. `looseText` is
+// the person's own words, matched word by word, so that something still
+// comes back when the phrases find nothing. At most two passages per
+// document, so one long paper can't crowd out the rest.
+async function searchLibraryInPostgres(terms, looseText) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL statement_timeout = 6000");
+    const phraseList = (terms || []).filter(Boolean);
+    const { rows } = await client.query(
+      `
+      WITH strict_q AS (
+        SELECT array_agg(phraseto_tsquery('english', t)) AS qs
+        FROM unnest($1::text[]) AS t
+        WHERE numnode(phraseto_tsquery('english', t)) > 0
+      ),
+      loose_q AS (
+        SELECT array_agg((chr(39) || replace(lexeme, chr(39), chr(39) || chr(39)) || chr(39))::tsquery) AS qs
+        FROM unnest(to_tsvector('english', $2::text))
+      ),
+      q AS (
+        SELECT qs, (SELECT string_agg(x::text, ' | ')::tsquery FROM unnest(qs) AS x) AS anyq
+        FROM (SELECT coalesce((SELECT qs FROM strict_q), (SELECT qs FROM loose_q)) AS qs) AS pick
+        WHERE qs IS NOT NULL
+      ),
+      -- Cheap first pass: how many of the terms does each passage contain?
+      -- Only the best 400 go on to the slower, finer ranking below, which
+      -- keeps the search quick on a small database even for common words.
+      cand AS (
+        SELECT c.id, (SELECT count(*) FROM unnest(q.qs) AS x WHERE c.tsv @@ x) AS matched
+        FROM library_chunks c, q
+        WHERE c.tsv @@ q.anyq
+        ORDER BY matched DESC
+        LIMIT 400
+      ),
+      hits AS (
+        SELECT c.id, c.doc, c.title, c.source, c.body,
+               cand.matched + ts_rank_cd(c.tsv, q.anyq, 32) AS score
+        FROM cand JOIN library_chunks c ON c.id = cand.id, q
+      ),
+      ranked AS (
+        SELECT *, row_number() OVER (PARTITION BY doc ORDER BY score DESC, id) AS per_doc
+        FROM hits
+      )
+      SELECT doc, title, source, body, score
+      FROM ranked
+      WHERE per_doc <= 2
+      ORDER BY score DESC, doc
+      LIMIT $3
+      `,
+      [phraseList, String(looseText || "").slice(0, 600), LIBRARY_TOP_K]
+    );
+    await client.query("COMMIT");
+    return rows;
+  } catch (err) {
+    try { await client.query("ROLLBACK"); } catch (_) {}
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// Returns the same kind of text block getLibraryContext builds from
+// Pinecone, or null if the Postgres library has nothing to offer.
+async function getPostgresLibraryContext(userText, assistantText) {
+  if (!pool || libraryChunkCount === 0) return null;
+  try {
+    const terms = await buildSearchTerms(userText, assistantText);
+    let rows = await searchLibraryInPostgres(terms, userText);
+    if (rows.length === 0 && terms) rows = await searchLibraryInPostgres(null, userText);
+    if (rows.length === 0) {
+      console.log("[library] Postgres search found nothing for this turn");
+      return null;
+    }
+    console.log(
+      `[library] POSTGRES LIBRARY used — terms: ${(terms || ["(person's own words)"]).join(", ")} — ` +
+        `${rows.length} passage(s) from: ${rows.map((r) => r.doc).join(" | ")}`
+    );
+    const formatted = rows
+      .map((r, i) => `[Source ${i + 1}: ${r.title || r.doc} (${r.doc})]\n${r.body}`)
+      .join("\n\n");
+    return `SIR MUIR GRAY'S LIBRARY — passages retrieved for this reply\n\n${formatted}`;
+  } catch (err) {
+    console.error("[library] Postgres search failed:", err.message || err);
+    return null;
+  }
+}
+
+function isAdmin(req) {
+  if (!LIBRARY_ADMIN_SECRET) return false;
+  const given = String(req.get("x-admin-secret") || "");
+  const a = crypto.createHash("sha256").update(given).digest();
+  const b = crypto.createHash("sha256").update(String(LIBRARY_ADMIN_SECRET)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function requireAdmin(req, res, next) {
+  if (!LIBRARY_ADMIN_SECRET) {
+    return res.status(503).json({ error: "No admin secret is set on this deployment (CRON_SECRET or LIBRARY_ADMIN_SECRET)." });
+  }
+  if (!pool) return res.status(503).json({ error: "No database is connected (DATABASE_URL)." });
+  if (!isAdmin(req)) return res.status(401).json({ error: "Wrong admin secret." });
+  next();
+}
+
+app.get("/api/admin/library-status", requireAdmin, async (_req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT count(*)::int AS passages, count(DISTINCT doc)::int AS documents,
+              pg_size_pretty(pg_total_relation_size('library_chunks')) AS size
+       FROM library_chunks`
+    );
+    res.json({ ...rows[0], inUse: libraryChunkCount > 0 });
+  } catch (err) {
+    console.error("[library-admin] status failed:", err);
+    res.status(500).json({ error: "Couldn't read the library table." });
+  }
+});
+
+// Receives the library a batch at a time from the /admin/library page.
+// reset:true (sent with the first batch) empties the table first. While a
+// load is running the chat does not use the half-filled table.
+app.post("/api/admin/library-import", requireAdmin, async (req, res) => {
+  try {
+    const { reset, chunks } = req.body || {};
+    if (reset) {
+      libraryChunkCount = 0;
+      await pool.query(`TRUNCATE library_chunks RESTART IDENTITY`);
+    }
+    const list = Array.isArray(chunks) ? chunks.filter((c) => c && c.doc && c.body) : [];
+    if (list.length > 0) {
+      await pool.query(
+        `INSERT INTO library_chunks (doc, category, title, source, chunk_no, body)
+         SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::int[], $6::text[])`,
+        [
+          list.map((c) => String(c.doc)),
+          list.map((c) => (c.cat == null ? null : String(c.cat))),
+          list.map((c) => (c.title == null ? null : String(c.title))),
+          list.map((c) => (c.src == null ? null : String(c.src))),
+          list.map((c) => (Number.isFinite(Number(c.n)) ? Number(c.n) : null)),
+          list.map((c) => String(c.body).replace(/\u0000/g, " ")),
+        ]
+      );
+    }
+    res.json({ ok: true, inserted: list.length });
+  } catch (err) {
+    console.error("[library-admin] import failed:", err);
+    res.status(500).json({ error: "That batch couldn't be saved: " + String(err.message || err).slice(0, 200) });
+  }
+});
+
+// Called once after the last batch: tidies the table's statistics and
+// switches the chat over to the freshly loaded library.
+app.post("/api/admin/library-finish", requireAdmin, async (_req, res) => {
+  try {
+    await pool.query(`ANALYZE library_chunks`);
+    const n = await refreshLibraryCount();
+    res.json({ ok: true, passages: n });
+  } catch (err) {
+    console.error("[library-admin] finish failed:", err);
+    res.status(500).json({ error: "Couldn't finish the load." });
+  }
+});
+
+// Test box on the admin page: shows which passages a given sentence pulls up.
+app.post("/api/admin/library-search", requireAdmin, async (req, res) => {
+  try {
+    const q = String((req.body || {}).q || "").trim();
+    if (!q) return res.status(400).json({ error: "Type something to search for." });
+    const terms = await buildSearchTerms(q, "");
+    let rows = await searchLibraryInPostgres(terms, q);
+    if (rows.length === 0 && terms) rows = await searchLibraryInPostgres(null, q);
+    res.json({
+      terms: terms || [],
+      results: rows.map((r) => ({ doc: r.doc, title: r.title, score: Number(r.score).toFixed(3), excerpt: r.body.slice(0, 400) })),
+    });
+  } catch (err) {
+    console.error("[library-admin] search failed:", err);
+    res.status(500).json({ error: "Search failed: " + String(err.message || err).slice(0, 200) });
+  }
+});
+
+const LIBRARY_ADMIN_PAGE = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Library admin</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 20px;color:#1f2d27;background:#f7f4ec;line-height:1.5}
+  h1{font-size:24px} h2{font-size:18px;margin-top:36px}
+  label{display:block;font-weight:600;margin:16px 0 6px}
+  input[type=password],input[type=text]{width:100%;padding:10px;font-size:16px;border:1px solid #b9b3a3;border-radius:6px;box-sizing:border-box}
+  button{margin-top:16px;padding:12px 20px;font-size:16px;border:0;border-radius:6px;background:#24523f;color:#fff;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  #status,#found{margin-top:16px;padding:12px;background:#fff;border:1px solid #d8d2c2;border-radius:6px;white-space:pre-wrap;font-size:14px}
+  .warn{color:#8a2c0e}
+</style></head><body>
+<h1>Library admin</h1>
+<p>Private page. Loads the library file into the database and lets you test the search.</p>
+<label for="secret">Admin secret</label>
+<input id="secret" type="password" autocomplete="off">
+<button id="check">Check what is loaded</button>
+
+<h2>Load the library</h2>
+<p>Pick the file <strong>library-index.jsonl.gz</strong>. Loading replaces whatever is in the database now. Keep this tab open until you see "Finished".</p>
+<input id="file" type="file" accept=".gz,.jsonl">
+<br><button id="load">Load library</button>
+
+<h2>Test the search</h2>
+<input id="q" type="text" placeholder="e.g. I feel unsteady on the stairs">
+<button id="search">Search</button>
+<div id="status">Ready.</div>
+<div id="found" hidden></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const say = (t, warn) => { $("status").textContent = t; $("status").className = warn ? "warn" : ""; };
+async function api(path, method, body) {
+  const r = await fetch(path, { method, headers: { "content-type": "application/json", "x-admin-secret": $("secret").value }, body: body ? JSON.stringify(body) : undefined });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("Request failed (" + r.status + ")"));
+  return data;
+}
+$("check").onclick = async () => {
+  try { const s = await api("/api/admin/library-status", "GET"); say("Loaded now: " + s.passages + " passages from " + s.documents + " documents (" + s.size + "). In use by the chat: " + (s.inUse ? "yes" : "no") + "."); }
+  catch (e) { say(e.message, true); }
+};
+$("load").onclick = async () => {
+  const file = $("file").files[0];
+  if (!file) return say("Pick the library file first.", true);
+  if (!$("secret").value) return say("Enter the admin secret first.", true);
+  $("load").disabled = true;
+  try {
+    await api("/api/admin/library-status", "GET");
+    let stream = file.stream();
+    if (file.name.endsWith(".gz")) stream = stream.pipeThrough(new DecompressionStream("gzip"));
+    const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
+    let carry = "", batch = [], bytes = 0, sent = 0, first = true;
+    const flush = async () => {
+      if (batch.length === 0 && !first) return;
+      let lastErr;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try { await api("/api/admin/library-import", "POST", { reset: first, chunks: batch }); lastErr = null; break; }
+        catch (e) { lastErr = e; if (first || /secret/i.test(e.message)) break; await new Promise((r) => setTimeout(r, 2000 * attempt)); }
+      }
+      if (lastErr) throw lastErr;
+      sent += batch.length; first = false; batch = []; bytes = 0;
+      say("Loading... " + sent.toLocaleString() + " passages so far. Keep this tab open.");
+    };
+    const take = async (line) => {
+      line = line.trim(); if (!line) return;
+      batch.push(JSON.parse(line)); bytes += line.length;
+      if (bytes > 400000) await flush();
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      carry += value;
+      const lines = carry.split("\\n"); carry = lines.pop();
+      for (const line of lines) await take(line);
+    }
+    await take(carry); await flush();
+    const fin = await api("/api/admin/library-finish", "POST", {});
+    say("Finished. " + fin.passages.toLocaleString() + " passages loaded. The chat now uses this library.");
+  } catch (e) { say("Stopped: " + e.message + ". Nothing is half-used: the chat only switches over after a full load. Press Load library to start again.", true); }
+  $("load").disabled = false;
+};
+$("search").onclick = async () => {
+  try {
+    const d = await api("/api/admin/library-search", "POST", { q: $("q").value });
+    $("found").hidden = false;
+    $("found").textContent = "Search terms: " + d.terms.join(", ") + "\\n\\n" + (d.results.length ? d.results.map((r, i) => (i + 1) + ". " + r.doc + "  [" + r.score + "]\\n" + r.excerpt + "...").join("\\n\\n") : "Nothing found.");
+    say("Search done.");
+  } catch (e) { say(e.message, true); }
+};
+</script></body></html>`;
+
+app.get("/admin/library", (_req, res) => {
+  res.set("X-Robots-Tag", "noindex").type("html").send(LIBRARY_ADMIN_PAGE);
+});
+
 // Debug endpoint: runs the exact same library lookup the chat uses, for one
 // query typed straight into a URL, and reports back whether the answer came
 // from the real Pinecone library or the small fallback sample — plus, when
@@ -201,6 +615,10 @@ async function getLibraryContext(query) {
 // "usedRealLibrary": true with a list of real filenames in "sources" is
 // proof positive — the hardcoded fallback sample has no files to name.
 app.get("/api/debug/library", async (req, res) => {
+  // This returns raw library text, so it is for the admin only (send the
+  // admin secret in an x-admin-secret header). The test box on
+  // /admin/library does the same job without any typing of headers.
+  if (!isAdmin(req)) return res.status(401).json({ error: "Admin only." });
   const q = String(req.query.q || "").trim();
   if (!q) {
     return res
@@ -415,8 +833,10 @@ Use web_search to check any such specific claim against current, reputable guida
 USPSTF, WHO, or similarly authoritative sources). Most plans will check out fine — only
 change what's actually wrong or out of date.
 
-If you find something outdated or incorrect, correct it in place and add a short note in
-parentheses explaining what changed and why. If everything checks out, return the plan
+If you find something outdated or incorrect, correct it in place so the sentence reads
+naturally to the person the plan is for. Do not add a note about what changed, and never
+mention "the draft", the checking process or what the text said before: the reader only
+ever sees the finished plan. If everything checks out, return the plan
 exactly as given. Do not add new advice, activities or sections beyond what's needed to
 correct or confirm what's already there, and keep the same headings and structure.
 
@@ -441,7 +861,7 @@ async function verifyPlanAgainstCurrentGuidance(planText) {
       },
       body: JSON.stringify({
         model: MODEL,
-        max_tokens: 4096,
+        max_tokens: 8192,
         system: VERIFY_SYSTEM_PROMPT,
         messages: [{ role: "user", content: planText }],
         tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 4 }],
@@ -454,10 +874,16 @@ async function verifyPlanAgainstCurrentGuidance(planText) {
     }
 
     const data = await verifyRes.json();
+    if (data.stop_reason === "max_tokens") {
+      console.warn("[sense-check] reply hit the max_tokens limit and was cut short");
+    }
     const rawOutput = (data.content || [])
       .filter((block) => block.type === "text")
       .map((block) => block.text)
-      .join("\n")
+      // Joined with no separator: when web search is used the reply arrives
+      // as many small text pieces, and a line break between them split
+      // sentences mid-way on screen.
+      .join("")
       .trim();
 
     // Pull out only what's between the markers, however much narration the
@@ -505,7 +931,11 @@ app.post("/api/chat", async (req, res) => {
     // most relevant to what the tester just said, then build the system
     // prompt around those (falls back to the small sample on any failure —
     // see getLibraryContext above).
-    const knowledgeBaseText = await getLibraryContext(String(lastUserMessage?.content || ""));
+    const lastAssistantMessage = [...messages].reverse().find((m) => m.role === "assistant");
+    const knowledgeBaseText = await getLibraryContext(
+      String(lastUserMessage?.content || ""),
+      String(lastAssistantMessage?.content || "")
+    );
 
     const forceWrapUp = messages.length >= FORCE_PLAN_AT_MESSAGE_COUNT;
 
@@ -519,7 +949,7 @@ app.post("/api/chat", async (req, res) => {
       // was cutting replies off mid-search, which is why the app started
       // stalling and needing an "ok" nudge to carry on instead of finishing
       // the plan in one go.
-      max_tokens: 4096,
+      max_tokens: 8192,
       system: buildSystemPrompt(knowledgeBaseText, forceWrapUp),
       messages: messages.map((m) => ({ role: m.role, content: m.content })),
     };
@@ -559,7 +989,11 @@ app.post("/api/chat", async (req, res) => {
     let reply = (data.content || [])
       .filter((block) => block.type === "text")
       .map((block) => block.text)
-      .join("\n");
+      // No separator, for the same reason as in the sense check above.
+      .join("");
+    if (data.stop_reason === "max_tokens") {
+      console.warn("[chat] reply hit the max_tokens limit and was cut short");
+    }
 
     // Sense check: only the final plan makes specific, checkable claims
     // (a figure, a screening age, a guideline), so this only runs on the
@@ -813,7 +1247,7 @@ function escapeHtmlForEmail(text) {
 }
 
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, hasApiKey: Boolean(API_KEY), followupsEnabled });
+  res.json({ ok: true, hasApiKey: Boolean(API_KEY), followupsEnabled, libraryPassages: libraryChunkCount });
 });
 
 async function start() {
@@ -822,6 +1256,11 @@ async function start() {
       await ensureFollowupsTable();
     } catch (err) {
       console.error("Could not set up the follow-ups table:", err);
+    }
+    try {
+      await ensureLibraryTable();
+    } catch (err) {
+      console.error("Could not set up the library table:", err);
     }
   }
   app.listen(PORT, () => {
