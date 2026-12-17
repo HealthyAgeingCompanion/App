@@ -241,8 +241,61 @@
     padding: 4px 20px 20px;
     flex-wrap: wrap;
   }
+  /* ---- Voice: microphone button, listen buttons, read-aloud switch ---- */
+  #micBtn {
+    padding: 14px 16px;
+    background: white;
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    display: none;
+    align-items: center;
+    justify-content: center;
+  }
+  #micBtn svg { width: 24px; height: 24px; display: block; }
+  #micBtn.listening {
+    background: var(--danger);
+    border-color: var(--danger);
+    color: white;
+    animation: micPulse 1.2s ease-in-out infinite;
+  }
+  @keyframes micPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(122, 42, 42, 0.45); }
+    50% { box-shadow: 0 0 0 8px rgba(122, 42, 42, 0); }
+  }
+  @media (prefers-reduced-motion: reduce) { #micBtn.listening { animation: none; } }
+  button.listen-btn {
+    align-self: flex-start;
+    margin-top: -6px;
+    padding: 6px 12px;
+    font-size: 15px;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--accent);
+    border: 1px solid var(--border);
+  }
+  button.listen-btn:hover { border-color: var(--accent); }
+  .voice-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 8px 20px;
+    font-size: 15px;
+    color: var(--muted);
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+  .voice-bar label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .voice-bar input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
+  #voiceStatus { color: var(--danger); }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); white-space: nowrap;
+  }
   @media (max-width: 480px) {
     body { font-size: 17px; }
+    button#sendBtn { padding: 14px 16px; }
     header h1 { font-size: 22px; }
     .field-row { flex-direction: column; gap: 0; }
   }
@@ -263,6 +316,9 @@
     type here is stored on our servers, unless you choose a two-week check-in at the end, in
     which case we keep only your email address and a short summary of today's plan, purely to
     send that one follow-up.
+    <span id="voiceNotice" style="display:none;"> If you use the microphone, your browser turns
+    your speech into text. Some browsers (Chrome, for example) do that on the browser maker's
+    servers, not ours.</span>
   </div>
 
   <main id="chat"></main>
@@ -346,8 +402,24 @@
     <button id="restartBtn" class="secondary">Start again</button>
   </div>
 
+  <div id="voiceBar" class="voice-bar">
+    <label id="autoReadLabel" style="display:none;">
+      <input id="autoReadToggle" type="checkbox" />
+      Read replies aloud
+    </label>
+    <span id="voiceStatus" role="status" aria-live="polite"></span>
+  </div>
+
   <footer id="inputBar" style="display:none;">
     <textarea id="userInput" rows="1" placeholder="Type your answer…"></textarea>
+    <button id="micBtn" type="button" aria-pressed="false" title="Speak your answer">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="9" y="2" width="6" height="12" rx="3"></rect>
+        <path d="M5 10v1a7 7 0 0 0 14 0v-1"></path>
+        <line x1="12" y1="18" x2="12" y2="22"></line>
+      </svg>
+      <span class="sr-only" id="micLabel">Speak your answer</span>
+    </button>
     <button id="sendBtn">Send</button>
   </footer>
 </div>
@@ -398,6 +470,210 @@
   let lastRecommendations = [];
   let sending = false;
 
+
+  // -------------------------------------------------------------------------
+  // VOICE. Two separate, optional extras, both built into the browser:
+  //  - a microphone button that turns speech into text in the answer box
+  //    (the person still presses Send, so they can check it first)
+  //  - a "Listen" button under each reply, plus a "Read replies aloud" switch
+  // Where a browser lacks either one, that control simply never appears and
+  // typing and reading carry on exactly as before.
+  // -------------------------------------------------------------------------
+  const micBtn = document.getElementById("micBtn");
+  const micLabel = document.getElementById("micLabel");
+  const voiceBar = document.getElementById("voiceBar");
+  const voiceStatus = document.getElementById("voiceStatus");
+  const voiceNotice = document.getElementById("voiceNotice");
+  const autoReadLabel = document.getElementById("autoReadLabel");
+  const autoReadToggle = document.getElementById("autoReadToggle");
+  const LISTEN_LABEL = "\u{1F50A} Listen";
+  const STOP_LABEL = "\u25A0 Stop";
+
+  const canSpeak = "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let micAvailable = Boolean(Recognition);
+  let autoRead = false;
+  let speakingBtn = null;
+  let speakRun = 0;
+
+  try { autoRead = canSpeak && localStorage.getItem("hacAutoRead") === "1"; } catch (e) {}
+  if (canSpeak) {
+    autoReadLabel.style.display = "flex";
+    autoReadToggle.checked = autoRead;
+    // Voices load a moment after the page does in some browsers; asking
+    // early means the list is ready by the first reply.
+    try { window.speechSynthesis.getVoices(); } catch (e) {}
+  }
+  if (micAvailable) voiceNotice.style.display = "inline";
+
+  function setVoiceStatus(text) {
+    voiceStatus.textContent = text || "";
+  }
+
+  function showVoiceControls(show) {
+    voiceBar.style.display = show && (canSpeak || micAvailable) ? "flex" : "none";
+    micBtn.style.display = show && micAvailable ? "flex" : "none";
+  }
+
+  function pickVoice() {
+    let voices = [];
+    try { voices = window.speechSynthesis.getVoices() || []; } catch (e) {}
+    return (
+      voices.find((v) => v.lang === "en-GB" && v.localService) ||
+      voices.find((v) => v.lang === "en-GB") ||
+      voices.find((v) => /^en[-_]/i.test(v.lang) && v.localService) ||
+      voices.find((v) => /^en/i.test(v.lang)) ||
+      null
+    );
+  }
+
+  // Long passages are cut into sentence-sized pieces: some browsers go
+  // silent part-way through a single long stretch of speech.
+  function splitForSpeech(text) {
+    const clean = text
+      .replace(/https?:\/\/\S+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const sentences = clean.match(/[^.!?:;]+[.!?:;]*\s*/g) || [clean];
+    const parts = [];
+    let cur = "";
+    sentences.forEach((sn) => {
+      if ((cur + sn).length > 220 && cur) { parts.push(cur.trim()); cur = ""; }
+      cur += sn;
+    });
+    if (cur.trim()) parts.push(cur.trim());
+    return parts;
+  }
+
+  function stopSpeaking() {
+    speakRun++;
+    if (canSpeak) { try { window.speechSynthesis.cancel(); } catch (e) {} }
+    if (speakingBtn) { speakingBtn.textContent = LISTEN_LABEL; speakingBtn = null; }
+  }
+
+  function speakBubble(bubbleEl, btn) {
+    if (!canSpeak) return;
+    stopSpeaking();
+    stopListening();
+    const parts = splitForSpeech(bubbleEl.innerText || bubbleEl.textContent || "");
+    if (parts.length === 0) return;
+    const run = ++speakRun;
+    const voice = pickVoice();
+    speakingBtn = btn;
+    btn.textContent = STOP_LABEL;
+    parts.forEach((part, i) => {
+      const u = new SpeechSynthesisUtterance(part);
+      u.lang = voice ? voice.lang : "en-GB";
+      if (voice) u.voice = voice;
+      u.rate = 0.95;
+      const finish = () => {
+        if (run === speakRun && i === parts.length - 1 && speakingBtn === btn) {
+          btn.textContent = LISTEN_LABEL;
+          speakingBtn = null;
+        }
+      };
+      u.onend = finish;
+      u.onerror = finish;
+      window.speechSynthesis.speak(u);
+    });
+  }
+
+  // iPhones and iPads only let a page start speaking in direct response to
+  // a tap. Speaking one silent word during the tap on Send or Start keeps
+  // the door open for the reply that arrives a few seconds later.
+  function primeSpeech() {
+    if (!canSpeak || !autoRead) return;
+    try {
+      const u = new SpeechSynthesisUtterance(" ");
+      u.volume = 0;
+      window.speechSynthesis.speak(u);
+    } catch (e) {}
+  }
+
+  autoReadToggle.addEventListener("change", () => {
+    autoRead = autoReadToggle.checked;
+    try { localStorage.setItem("hacAutoRead", autoRead ? "1" : "0"); } catch (e) {}
+    if (autoRead) primeSpeech(); else stopSpeaking();
+  });
+
+  // ---- Microphone ----
+  let recognition = null;
+  let listening = false;
+  let textBeforeDictation = "";
+
+  function setListening(on) {
+    listening = on;
+    micBtn.classList.toggle("listening", on);
+    micBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    const label = on ? "Stop listening" : "Speak your answer";
+    micBtn.title = label;
+    micLabel.textContent = label;
+    userInput.placeholder = on ? "Listening… speak now" : "Type your answer…";
+  }
+
+  function stopListening() {
+    if (recognition && listening) { try { recognition.stop(); } catch (e) {} }
+  }
+
+  function retireMic(message) {
+    micAvailable = false;
+    micBtn.style.display = "none";
+    voiceNotice.style.display = "none";
+    setVoiceStatus(message);
+  }
+
+  function startListening() {
+    if (!micAvailable || listening || sending) return;
+    stopSpeaking();
+    setVoiceStatus("");
+    try {
+      recognition = new Recognition();
+    } catch (e) {
+      retireMic("Voice typing isn't available in this browser. Please type your answer.");
+      return;
+    }
+    recognition.lang = "en-GB";
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+    textBeforeDictation = userInput.value.trim();
+
+    recognition.onstart = () => setListening(true);
+    recognition.onresult = (event) => {
+      let heard = "";
+      for (let i = 0; i < event.results.length; i++) heard += event.results[i][0].transcript;
+      heard = heard.trim();
+      userInput.value = textBeforeDictation ? textBeforeDictation + " " + heard : heard;
+      autoGrow();
+    };
+    recognition.onerror = (event) => {
+      const code = event.error;
+      if (code === "not-allowed" || code === "service-not-allowed") {
+        setVoiceStatus("The microphone is blocked. Allow it for this page in your browser, or type your answer.");
+      } else if (code === "network" || code === "language-not-supported") {
+        retireMic("Voice typing isn't available in this browser. Please type your answer.");
+      } else if (code === "audio-capture") {
+        setVoiceStatus("No microphone was found. Please type your answer.");
+      } else if (code === "no-speech") {
+        setVoiceStatus("I didn't catch anything. Tap the microphone and try again.");
+      }
+    };
+    recognition.onend = () => {
+      setListening(false);
+      autoGrow();
+      userInput.focus();
+    };
+    try {
+      recognition.start();
+    } catch (e) {
+      setListening(false);
+    }
+  }
+
+  micBtn.addEventListener("click", () => {
+    if (listening) stopListening(); else startListening();
+  });
+
   function escapeHtml(text) {
     const div = document.createElement("div");
     div.textContent = text;
@@ -441,6 +717,18 @@
       div.textContent = text;
     }
     chatEl.appendChild(div);
+    if ((role === "assistant" || role === "danger") && canSpeak) {
+      const listen = document.createElement("button");
+      listen.type = "button";
+      listen.className = "listen-btn";
+      listen.textContent = LISTEN_LABEL;
+      listen.addEventListener("click", () => {
+        if (speakingBtn === listen) stopSpeaking();
+        else speakBubble(div, listen);
+      });
+      chatEl.appendChild(listen);
+      if (autoRead) speakBubble(div, listen);
+    }
     scrollToBottom();
     return div;
   }
@@ -499,6 +787,7 @@
       }
 
       if (data.redFlag) {
+        stopListening();
         addBubble("danger", data.reply);
         inputBar.style.display = "none";
         planActions.style.display = "none";
@@ -578,6 +867,10 @@
   function handleSend() {
     const text = userInput.value.trim();
     if (!text || sending) return;
+    stopListening();
+    stopSpeaking();
+    setVoiceStatus("");
+    primeSpeech();
     addBubble("user", text);
     messages.push({ role: "user", content: text });
     userInput.value = "";
@@ -617,6 +910,8 @@
 
     startScreen.style.display = "none";
     inputBar.style.display = "flex";
+    showVoiceControls(true);
+    primeSpeech();
     messages = [
       {
         role: "user",
@@ -760,6 +1055,11 @@
     testerLocation = "";
     committedActionText = "";
     lastRecommendations = [];
+    stopListening();
+    stopSpeaking();
+    setVoiceStatus("");
+    showVoiceControls(false);
+    inputBar.style.display = "none";
     chatEl.innerHTML = "";
     planActions.style.display = "none";
     commitStep.style.display = "none";
