@@ -66,7 +66,9 @@ Worth raising with your GP: ask whether your blood pressure tablets could make y
           title: "Loosen up in the mornings", area: "suppleness",
           reason: "Morning stiffness makes reaching and bending harder over time, and 10 minutes of stretching on weekdays keeps you moving freely.",
           today: "Try five minutes of gentle stretches before the dog walk.",
-          stat: null, drawings: [], planner: { label: "Suppleness: 10 minutes stretching", days: ["mon", "tue", "wed", "thu", "fri"] },
+          // Planted fault: a recommended amount in the big-number box.
+          stat: { value: "10 minutes", label: "of stretching on weekdays" },
+          drawings: [], planner: { label: "Suppleness: 10 minutes stretching", days: ["mon", "tue", "wed", "thu", "fri"] },
         },
         {
           title: "Keep the hiking going", area: "stamina",
@@ -102,7 +104,7 @@ Worth raising with your GP: ask whether your blood pressure tablets could make y
 1. **Build leg strength (Strength).** Getting out of a chair without your arms is the foundation of staying independent, and strength and balance exercise brings 23% fewer falls. Today: stand up from a sturdy chair and sit down slowly, five times, then hold the worktop and rise onto your toes ten times. Do this on Monday, Wednesday and Friday.
 2. **Find some company (Company).** Seeing people regularly matters for your health as much as staying active does. Today: ring Age UK Swindon and ask about their Thursday lunch club.
 3. **A little more walking (Stamina).** Adding a few minutes each week builds the stamina you need to get about on your own. Today: walk to the shop the long way round on weekdays, holding someone's arm if you need to.
-4. **Help your sleep (Sleep).** Daylight in the morning and a regular bedtime help most people sleep longer. Today: sit by a window with your morning cup of tea, every day.
+4. **Help your sleep (Sleep).** You sleep about 5 hours and you wake up a lot in the night. Daylight in the morning and a regular bedtime help most people sleep longer. Today: sit by a window with your morning cup of tea, every day.
 
 ### Activities worth trying
 
@@ -157,7 +159,8 @@ Worth raising with your GP: your fall last winter and how little you're sleeping
           title: "Help your sleep (Sleep).", area: "sleep",
           reason: "Daylight in the morning and a regular bedtime help most people sleep longer.",
           today: "Sit by a window with your morning cup of tea, every day.",
-          stat: null, drawings: [], planner: { label: "Sleep: morning daylight", days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] },
+          // Planted fault: the person's own figure in the big-number box.
+          stat: { value: "5 hours", label: "and you wake up a lot in the night" }, drawings: [], planner: { label: "Sleep: morning daylight", days: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] },
         },
       ],
       activities: [
@@ -173,11 +176,12 @@ Worth raising with your GP: your fall last winter and how little you're sleeping
   // arrives on the second turn, before web search would normally switch on.
   Pat: {
     intake: { name: "Pat", ageBand: "65-69", location: "Leeds" },
-    answers: ["Fine I suppose. Not much exercise. Sleep's ok. Don't see many people. Just want to keep going."],
+    answers: ["Fine I suppose. Not much exercise. Sleep's ok. Memory is fine. Don't see many people. Just want to keep going."],
     planWithoutSearch: `## Your plan
 
 1. **Start walking (Stamina).** A little daily walking is the simplest way to build stamina. Today: walk for 10 minutes after lunch.
 2. **Get out among people (Company).** Company keeps people well as they age. Today: look up one local group and go once this week.
+3. **Connection: make singing part of your week (Company).** Singing with others lifts mood. Today: email a local choir to ask about joining.
 
 ### Activities worth trying
 
@@ -193,6 +197,7 @@ Worth raising with your GP: nothing specific came up, but a routine check is wor
 
 1. **Start walking (Stamina).** A little daily walking is the simplest way to build stamina. Today: walk for 10 minutes after lunch on weekdays.
 2. **Get out among people (Company).** Company keeps people well as they age. Today: look up one local group and go once this week.
+3. **Connection: make singing part of your week (Company).** Singing with others lifts mood. Today: email a local choir to ask about joining.
 
 ### Activities worth trying
 
@@ -213,7 +218,8 @@ Worth raising with your GP: nothing specific came up, but a routine check is wor
         { area: "sleep", score: 3, evidence: "Sleep's ok" },
         // Mistakes to catch: Pat never said either of these.
         { area: "strength", score: 3, evidence: "I do some weights at home" },
-        { area: "memory", score: 3, evidence: "" },
+        // A near-quote of "Memory is fine": should now be accepted.
+        { area: "memory", score: 3, evidence: "Memory's fine" },
       ],
       week: {
         // Mistakes to catch: Pat gave no numbers at all.
@@ -236,6 +242,13 @@ Worth raising with your GP: nothing specific came up, but a routine check is wor
           reason: "Company keeps people well as they age.",
           today: "Look up one local group and go once this week.",
           stat: null, drawings: [], planner: { label: "Company: one group", days: ["wed"] },
+        },
+        {
+          // Planted fault from 18 December: a change with no rhythm and no days.
+          title: "Connection: make singing part of your week", area: "company",
+          reason: "Singing with others lifts mood.",
+          today: "Email a local choir to ask about joining.",
+          stat: null, drawings: [], planner: { label: "Connection: email a choir", days: [] },
         },
       ],
       activities: [

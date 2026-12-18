@@ -15,13 +15,21 @@ http.createServer((req, res) => {
   req.on("data", (d) => (buf += d));
   req.on("end", () => {
     const body = JSON.parse(buf);
+    // Same rule as the real model the app uses: the AI can't be forced to use a tool.
+    if (body.tool_choice && ["tool", "any"].includes(body.tool_choice.type)) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: 'tool_choice: type "tool" and "any" are not supported for this model.' } }));
+      return;
+    }
     const name = personaOf(body);
     const p = personas[name];
     const system = String(body.system || "");
     let out;
     if (system.startsWith("You are a fact-checking pass")) {
       calls.push({ name, kind: "fact-check" });
-      out = { content: [{ type: "text", text: "<verified_plan>" + body.messages[0].content + "</verified_plan>" }], stop_reason: "end_turn" };
+      // Planted fault for Geoffrey: the check's rewrite leaves a repeated word.
+      const checked = name === "Geoffrey" ? body.messages[0].content.replace("pick a route", "pick one picked route") : body.messages[0].content;
+      out = { content: [{ type: "text", text: "<verified_plan>" + checked + "</verified_plan>" }], stop_reason: "end_turn" };
     } else if (system.startsWith("You turn a finished")) {
       calls.push({ name, kind: "structure" });
       out = { content: [{ type: "tool_use", id: "t1", name: "plan_report", input: p.raw }], stop_reason: "tool_use" };
