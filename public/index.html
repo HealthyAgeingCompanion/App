@@ -6,6 +6,9 @@
 <title>The Healthy Ageing Companion</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.5/purify.min.js"></script>
+<link rel="stylesheet" href="/report.css" />
+<script src="/report-library.js"></script>
+<script src="/report-view.js"></script>
 <style>
   :root {
     --bg: #faf7f2;
@@ -293,7 +296,24 @@
     position: absolute; width: 1px; height: 1px; overflow: hidden;
     clip: rect(0 0 0 0); white-space: nowrap;
   }
+  /* The visual plan report sits full width in the chat. */
+  .report { margin: 4px 0 8px; }
+  /* Once the report is showing, the column widens to the report's design
+     width (820px plus the side padding). The chat before it is unchanged. */
+  .wrap.has-report { max-width: 860px; }
+  /* Inside the WordPress page the frame grows to fit the app (see the
+     "iframe height" code below), so the app must not force its own height. */
+  html.embedded .wrap { min-height: 0; }
+  @media print {
+    /* Print only the report: no header, chat, buttons or answer box. */
+    html, body { background: #FFFFFF; font-size: 13pt; }
+    .wrap { max-width: none; min-height: 0; display: block; }
+    .wrap > *:not(main) { display: none !important; }
+    main { padding: 0; overflow: visible; display: block; }
+    main > *:not(.report) { display: none !important; }
+  }
   @media (max-width: 480px) {
+    main { padding: 14px 12px; }
     body { font-size: 17px; }
     button#sendBtn { padding: 14px 16px; }
     header h1 { font-size: 22px; }
@@ -313,12 +333,12 @@
     ageing work, not medical advice, and it's not a substitute for seeing your GP. Your name,
     age band and location personalise this conversation and help find local activities near
     you. Gender, height and weight are optional and only help tailor suggestions. Nothing you
-    type here is stored on our servers, unless you choose a two-week check-in at the end, in
-    which case we keep only your email address and a short summary of today's plan, purely to
-    send that one follow-up.
-    <span id="voiceNotice" style="display:none;"> If you use the microphone, your browser turns
-    your speech into text. Some browsers (Chrome, for example) do that on the browser maker's
-    servers, not ours.</span>
+    type here is stored on our servers, unless you choose the reminder emails at the end, in
+    which case we keep your first name, email address, age band, town and a copy of today's
+    plan, purely to send those reminders.
+    <span id="voiceNotice" style="display:none;"> If you use the microphone or the Listen
+    button, your browser turns speech into text, or text into speech. Some browsers (Chrome and
+    Edge, for example) do that on the browser maker's servers, not ours.</span>
   </div>
 
   <main id="chat"></main>
@@ -398,6 +418,7 @@
   </div>
 
   <div id="planActions" class="plan-actions" style="display:none;">
+    <button id="printBtn" class="secondary" style="display:none;">Print my plan</button>
     <button id="downloadBtn" class="secondary">Download my plan</button>
     <button id="restartBtn" class="secondary">Start again</button>
   </div>
@@ -468,7 +489,33 @@
   let testerLocation = "";
   let committedActionText = "";
   let lastRecommendations = [];
+  let lastReport = null;
   let sending = false;
+  const printBtn = document.getElementById("printBtn");
+
+  // -------------------------------------------------------------------------
+  // IFRAME HEIGHT. On healthyageingcompanion.com the app sits in a frame.
+  // The app tells the page around it how tall it is, so the frame can grow
+  // to fit and there is only one scrollbar, and asks it to scroll to new
+  // messages. The WordPress page needs a matching snippet to listen.
+  // -------------------------------------------------------------------------
+  let embedded = false;
+  try { embedded = window.self !== window.top; } catch (e) { embedded = true; }
+  function tellParent(msg) {
+    if (!embedded) return;
+    try { window.parent.postMessage(msg, "*"); } catch (e) {}
+  }
+  if (embedded) {
+    document.documentElement.classList.add("embedded");
+    let lastHeight = 0;
+    const sendHeight = () => {
+      const h = Math.ceil(document.documentElement.scrollHeight);
+      if (h !== lastHeight) { lastHeight = h; tellParent({ type: "hac-height", height: h }); }
+    };
+    if ("ResizeObserver" in window) new ResizeObserver(sendHeight).observe(document.body);
+    window.addEventListener("load", sendHeight);
+    setInterval(sendHeight, 1500);
+  }
 
 
   // -------------------------------------------------------------------------
@@ -504,7 +551,7 @@
     // early means the list is ready by the first reply.
     try { window.speechSynthesis.getVoices(); } catch (e) {}
   }
-  if (micAvailable) voiceNotice.style.display = "inline";
+  if (micAvailable || canSpeak) voiceNotice.style.display = "inline";
 
   function setVoiceStatus(text) {
     voiceStatus.textContent = text || "";
@@ -515,16 +562,39 @@
     micBtn.style.display = show && micAvailable ? "flex" : "none";
   }
 
+  // Picks the most natural-sounding English voice the device has. Every
+  // browser offers different voices. The old rule took the first British
+  // voice installed on the device, which on Windows is often an old,
+  // robotic one, while far better voices sat unused: Microsoft's "Natural"
+  // voices in Edge, Google's voices in Chrome, Apple's "Enhanced" and
+  // "Premium" voices on iPhones and Macs.
+  const ROBOTIC_VOICES = /espeak|desktop|zarvox|trinoids|whisper|wobble|bad news|good news|bells|bubbles|cellos|jester|organ|superstar|boing|bahh|albert|fred|junior|ralph|kathy|grandpa|grandma|rocko|shelley|eddy|flo|reed|sandy/i;
+  function voiceScore(v) {
+    let s = 0;
+    if (/^en[-_]GB/i.test(v.lang)) s += 30;
+    else if (/^en[-_](IE|AU|NZ)/i.test(v.lang)) s += 15;
+    else if (/^en/i.test(v.lang)) s += 5;
+    else return -1000;
+    if (/natural|neural|premium|enhanced|siri/i.test(v.name)) s += 100;
+    else if (/^google/i.test(v.name)) s += 70;
+    if (/^(Serena|Stephanie|Daniel|Kate|Jamie|Martha|Arthur|Oliver|Sonia|Libby|Ryan|Maisie|Thomas)\b/i.test(v.name)) s += 20;
+    if (ROBOTIC_VOICES.test(v.name)) s -= 200;
+    return s;
+  }
+  let chosenVoice = null;
   function pickVoice() {
+    if (chosenVoice) return chosenVoice;
     let voices = [];
     try { voices = window.speechSynthesis.getVoices() || []; } catch (e) {}
-    return (
-      voices.find((v) => v.lang === "en-GB" && v.localService) ||
-      voices.find((v) => v.lang === "en-GB") ||
-      voices.find((v) => /^en[-_]/i.test(v.lang) && v.localService) ||
-      voices.find((v) => /^en/i.test(v.lang)) ||
-      null
-    );
+    const best = voices
+      .map((v) => ({ v, s: voiceScore(v) }))
+      .filter((x) => x.s > -100)
+      .sort((a, b) => b.s - a.s)[0];
+    chosenVoice = best ? best.v : null;
+    return chosenVoice;
+  }
+  if (canSpeak) {
+    try { window.speechSynthesis.addEventListener("voiceschanged", () => { chosenVoice = null; }); } catch (e) {}
   }
 
   // Long passages are cut into sentence-sized pieces: some browsers go
@@ -552,10 +622,26 @@
   }
 
   function speakBubble(bubbleEl, btn) {
+    speakText(bubbleEl.innerText || bubbleEl.textContent || "", btn);
+  }
+
+  // The words of the plan, for Listen: read from the text version of the
+  // plan, not from the charts, so it never reads out "1, priority" and so on.
+  function planSpeechText(planMarkdown) {
+    const div = document.createElement("div");
+    div.innerHTML = renderMarkdown(planMarkdown);
+    div.style.position = "absolute"; div.style.left = "-9999px";
+    document.body.appendChild(div);
+    const text = div.innerText || div.textContent || "";
+    div.remove();
+    return text;
+  }
+
+  function speakText(text, btn) {
     if (!canSpeak) return;
     stopSpeaking();
     stopListening();
-    const parts = splitForSpeech(bubbleEl.innerText || bubbleEl.textContent || "");
+    const parts = splitForSpeech(text);
     if (parts.length === 0) return;
     const run = ++speakRun;
     const voice = pickVoice();
@@ -706,6 +792,15 @@
   function scrollToBottom() {
     chatEl.scrollTop = chatEl.scrollHeight;
     window.scrollTo(0, document.body.scrollHeight);
+    tellParent({ type: "hac-scroll", to: "bottom" });
+  }
+
+  // Brings the top of an element (the new report) into view, so people
+  // start reading at "Your plan", not at the bottom of a long page.
+  function scrollToElement(el) {
+    const top = el.getBoundingClientRect().top + window.pageYOffset;
+    window.scrollTo(0, Math.max(0, top - 12));
+    tellParent({ type: "hac-scroll", top: Math.max(0, top - 12) });
   }
 
   function addBubble(role, text) {
@@ -737,8 +832,14 @@
     const div = document.createElement("div");
     div.className = "typing";
     div.textContent = "Thinking…";
+    div.setAttribute("role", "status");
     chatEl.appendChild(div);
     scrollToBottom();
+    // Writing, checking and drawing a plan can take a minute. Say so, so
+    // nobody thinks the app has stuck.
+    setTimeout(() => {
+      if (div.isConnected) div.textContent = "Still working. Putting your plan together can take up to a minute…";
+    }, 12000);
     return div;
   }
 
@@ -760,10 +861,55 @@
       const tokens = marked.lexer(section);
       const listToken = tokens.find((t) => t.type === "list");
       if (!listToken || !listToken.items) return [];
-      return listToken.items.map((item) => (item.text || "").trim()).filter(Boolean);
+      return listToken.items
+        .map((item) => stripMarkdown(item.text || ""))
+        .filter(Boolean);
     } catch (err) {
       return [];
     }
+  }
+
+  // Removes markdown marks (**bold**, _italic_, `code`) from a line of text.
+  function stripMarkdown(text) {
+    return String(text)
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/(\*\*|__|\*|_|`)/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function intakeDetails() {
+    return { name: testerName, ageBand: testerAgeBand, location: testerLocation };
+  }
+
+  function showReport(report, plan) {
+    const holder = document.createElement("div");
+    holder.innerHTML = HACReport.build(report, plan, intakeDetails(), {
+      tools: true,
+      canSpeak,
+      imageBase: "/images/",
+      renderMarkdown,
+    });
+    const el = holder.firstElementChild;
+    chatEl.appendChild(el);
+    const listen = el.querySelector(".r-listen");
+    if (listen) {
+      const label = listen.textContent;
+      listen.addEventListener("click", () => {
+        if (speakingBtn === listen) { stopSpeaking(); listen.textContent = label; return; }
+        speakText(planSpeechText(plan), listen);
+      });
+      // speakText switches the button to "Stop" and back to LISTEN_LABEL;
+      // keep this button's longer wording.
+      new MutationObserver(() => {
+        if (listen.textContent === LISTEN_LABEL) listen.textContent = label;
+      }).observe(listen, { childList: true });
+      if (autoRead) speakText(planSpeechText(plan), listen);
+    }
+    el.querySelector(".r-print").addEventListener("click", () => window.print());
+    printBtn.style.display = "inline-block";
+    document.querySelector(".wrap").classList.add("has-report");
+    return el;
   }
 
   async function sendToServer() {
@@ -795,14 +941,28 @@
         return;
       }
 
-      addBubble("assistant", data.reply);
       messages.push({ role: "assistant", content: data.reply });
-
       const plan = extractPlan(data.reply);
-      if (plan) {
+
+      if (plan && data.report && window.HACReport) {
+        // The visual report replaces the plain rendering of the plan. Any
+        // words before "## Your plan" still appear as a normal reply.
+        const before = data.reply.slice(0, data.reply.indexOf("## Your plan")).trim();
+        if (before) addBubble("assistant", before);
         lastPlanMarkdown = plan;
+        lastReport = data.report;
+        const reportEl = showReport(data.report, plan);
         inputBar.style.display = "none";
-        showCommitOrFollowup();
+        showCommitOrFollowup(true);
+        scrollToElement(reportEl);
+      } else {
+        addBubble("assistant", data.reply);
+        if (plan) {
+          lastPlanMarkdown = plan;
+          lastReport = null;
+          inputBar.style.display = "none";
+          showCommitOrFollowup();
+        }
       }
     } catch (err) {
       typingEl.remove();
@@ -828,15 +988,28 @@
     scrollToBottom();
   }
 
-  function showCommitOrFollowup() {
-    const changes = extractChanges(lastPlanMarkdown);
+  // noScroll: when the report has just arrived, the page stays at the top
+  // of the report rather than jumping down to this step.
+  function showCommitOrFollowup(noScroll) {
+    // With a report, each choice is the change's clean title, and the
+    // reminder email gets the title plus that day's action. Without one,
+    // fall back to the plan's list items with the markdown marks removed.
+    let changes, labels;
+    if (lastReport && lastReport.changes && lastReport.changes.length) {
+      changes = lastReport.changes.map((c) => (c.today ? c.title + ": " + c.today : c.title));
+      labels = lastReport.changes.map((c) => c.title);
+    } else {
+      changes = extractChanges(lastPlanMarkdown);
+      labels = changes;
+    }
     lastRecommendations = changes.slice(0, 3);
     if (changes.length > 0) {
       commitChoices.innerHTML = "";
-      changes.forEach((changeText) => {
+      changes.forEach((changeText, i) => {
+        const label = labels[i];
         const btn = document.createElement("button");
         btn.className = "choice";
-        btn.textContent = changeText.length > 140 ? changeText.slice(0, 140) + "…" : changeText;
+        btn.textContent = label.length > 140 ? label.slice(0, 140) + "…" : label;
         btn.addEventListener("click", () => {
           committedActionText = changeText;
           commitStep.style.display = "none";
@@ -847,9 +1020,14 @@
       commitStep.style.display = "block";
     } else {
       committedActionText = "";
-      showFollowupOrFinish();
+      if (noScroll) {
+        if (followupsEnabled) followupStep.style.display = "block";
+        else planActions.style.display = "flex";
+      } else {
+        showFollowupOrFinish();
+      }
     }
-    scrollToBottom();
+    if (!noScroll) scrollToBottom();
   }
 
   function autoGrow() {
@@ -988,6 +1166,32 @@
 
   // Builds a standalone, styled HTML document for the downloadable report,
   // reusing the same colours and type as the page itself.
+  // The downloaded copy of the visual report: one file, with the report's
+  // own stylesheet inside it and pictures and fonts loaded from this site.
+  async function buildVisualReportHtml() {
+    const origin = window.location.origin;
+    let css = "";
+    try { css = await (await fetch("/report.css")).text(); } catch (e) {}
+    css = css.replace(/url\("\/fonts\//g, 'url("' + origin + "/fonts/");
+    const reportHtml = HACReport.build(lastReport, lastPlanMarkdown, intakeDetails(), {
+      tools: false,
+      imageBase: origin + "/images/",
+      renderMarkdown,
+    }).replace(/ loading="lazy"/g, "");
+    const title = testerName ? "Your plan, " + testerName : "Your plan";
+    return (
+      "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"UTF-8\">" +
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">" +
+      "<title>" + escapeHtml(title) + "</title><style>" + css +
+      "body{margin:0;background:#F8F5EF;}.page{max-width:820px;margin:0 auto;padding:24px 16px 48px;}" +
+      "@media print{body{background:#fff}.page{padding:0}}" +
+      "</style></head><body><div class=\"page\">" + reportHtml +
+      "<p style=\"font-family:Inter,system-ui,sans-serif;font-size:14px;color:#4D5A54;text-align:center;margin-top:16px\">" +
+      "Worth sharing this with someone who'll ask how you're getting on.</p>" +
+      "</div></body></html>"
+    );
+  }
+
   function buildReportHtml(planMarkdown, name) {
     const bodyHtml = renderMarkdown(planMarkdown);
     const today = new Date().toLocaleDateString("en-GB", {
@@ -1031,11 +1235,12 @@
     );
   }
 
-  downloadBtn.addEventListener("click", () => {
-    const html = buildReportHtml(
-      lastPlanMarkdown || "No plan was generated.",
-      testerName
-    );
+  printBtn.addEventListener("click", () => window.print());
+
+  downloadBtn.addEventListener("click", async () => {
+    const html = lastReport && window.HACReport
+      ? await buildVisualReportHtml()
+      : buildReportHtml(lastPlanMarkdown || "No plan was generated.", testerName);
     const blob = new Blob([html], { type: "text/html" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -1055,6 +1260,9 @@
     testerLocation = "";
     committedActionText = "";
     lastRecommendations = [];
+    lastReport = null;
+    printBtn.style.display = "none";
+    document.querySelector(".wrap").classList.remove("has-report");
     stopListening();
     stopSpeaking();
     setVoiceStatus("");

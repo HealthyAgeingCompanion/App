@@ -1,0 +1,38 @@
+<!--
+  Healthy Ageing Companion: embed for https://healthyageingcompanion.com/plan/
+
+  Paste this into a "Custom HTML" block on the WordPress page, in place of the
+  current link or frame. It shows the app in a frame that grows to fit what
+  the app is showing, so the page has one scrollbar, and it scrolls the page
+  to each new message and to the top of the finished plan.
+
+  It only listens to messages from the app's own addresses (listed below), so
+  no other site can resize or scroll the page.
+-->
+<iframe
+  id="hac-app"
+  src="https://app-a2x8.onrender.com/"
+  title="The Healthy Ageing Companion"
+  style="width:100%;border:0;height:900px;display:block"
+  allow="microphone"
+></iframe>
+<script>
+(function () {
+  var APP_ADDRESSES = ["https://app-a2x8.onrender.com"];
+  var frame = document.getElementById("hac-app");
+  window.addEventListener("message", function (e) {
+    if (APP_ADDRESSES.indexOf(e.origin) === -1 || !e.data) return;
+    var d = e.data;
+    if (d.type === "hac-height" && d.height > 0) {
+      frame.style.height = Math.ceil(d.height) + "px";
+    }
+    if (d.type === "hac-scroll") {
+      var frameTop = frame.getBoundingClientRect().top + window.pageYOffset;
+      var y = d.to === "bottom"
+        ? frameTop + frame.offsetHeight - window.innerHeight
+        : frameTop + (d.top || 0) - 16;
+      window.scrollTo({ top: Math.max(0, y), behavior: "smooth" });
+    }
+  });
+})();
+</script>

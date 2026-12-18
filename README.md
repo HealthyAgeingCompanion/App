@@ -41,6 +41,37 @@ that bypasses the AI entirely for anything urgent, and the web search being
 usable only for finding local activities, never for anything medical) are
 already wired in and tested — see "What's been tested" below.
 
+## The visual plan report (added December 2026)
+
+The finished plan now appears as a visual report instead of a block of text:
+a score chart, weekly meters against the UK guidelines, one card per change,
+a first-week planner to print and tick off, activity pictures, local places
+and the GP note. The full text of the plan is still there, under "Your plan
+as text", and "Download my plan" saves the visual report.
+
+How it works, in plain terms:
+
+- After the plan is written and fact-checked, one more AI call turns it into
+  structured data (`report.js`). Code then checks every number: a score must
+  rest on the person's own words, a weekly figure must be a number the person
+  actually gave, and a big statistic must appear word for word in the plan.
+  Anything that fails is left out, never replaced with a guess. If the whole
+  step fails, the plain text plan is shown as before.
+- None of this is stored. It goes straight to the person's browser.
+- **`scoring-rubric.md`** holds the 1-to-5 scoring descriptions in plain
+  English. It is a draft for Sir Muir Gray to approve or edit.
+- **`public/report-library.js`** lists the pictures (in `public/images/`),
+  the exercise drawings and the weekly targets. Adding a picture is one line.
+  Replacing a picture file with a new one of the same name needs no change.
+- **`wordpress-embed-snippet.html`** is the code for the WordPress page that
+  lets the frame grow to fit the app.
+- If someone answers everything in one go and the plan arrives before web
+  search would normally switch on, that turn is now written again, once, with
+  search on, so "Places near you" has real local results. The server log
+  says whether each plan was written with or without a search.
+- `test/` holds made-up people and a stand-in AI used to test all this
+  without an API key. It is not used by the live app.
+
 ## Before you do anything: get an API key
 
 1. Go to <https://console.anthropic.com>, sign up, and add a small amount of
