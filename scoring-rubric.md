@@ -85,6 +85,8 @@ Social contact and a sense of purpose.
 
 Keeping the mind active. The app does not judge memory problems: any memory worry goes to the GP note, not this score.
 
+If the person says their memory is fine, that counts as an answer: score at least 3, and 5 if they also keep their mind active. *(Added 18 December, draft for Muir.)*
+
 1: Rarely does anything that challenges the mind, and says their days feel empty or unstimulating.
 3: Does some reading, puzzles or hobbies, but little that is new or challenging.
 5: Regularly learns new things or takes on mental challenges (a language, an instrument, a course, a demanding hobby).

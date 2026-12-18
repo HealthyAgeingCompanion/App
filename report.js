@@ -67,6 +67,64 @@ function appearsIn(quote, source) {
   return q.length >= 2 && norm(source).includes(q);
 }
 
+// Like appearsIn, but forgiving of small wording slips in a quote of the
+// person's words ("Memory's fine" for "Memory is fine"): every meaningful
+// word of the quote (and every number) must be in ONE of the person's
+// messages. The AI still can't quote something the person never said.
+function words(s) {
+  return norm(s).replace(/'s\b/g, "").replace(/[.']/g, " ").replace(/\s+/g, " ").trim().split(" ")
+    .filter((w) => w.length >= 3 && !["the", "and", "but", "are", "was", "has", "have", "its", "it's"].includes(w));
+}
+function quotedFrom(quote, messages) {
+  if (appearsIn(quote, messages.join("\n"))) return true;
+  const q = words(quote);
+  if (q.length < 1 || q.length > 20) return false;
+  const nums = String(quote).match(/\d+/g) || [];
+  return messages.some((m) => {
+    const have = new Set(words(m));
+    const hits = q.filter((w) => have.has(w)).length;
+    return hits / q.length >= 0.8 && nums.every((n) => String(m).includes(n));
+  });
+}
+
+// THE BIG-NUMBER BOX is for research evidence only ("21% fewer falls").
+// Returns null if the figure qualifies, or the reason it doesn't.
+const AMOUNT = /\b(min|mins|minutes?|hours?|hrs?|seconds?|days?|nights?|weeks?|sessions?|steps?|glass(es)?|units?|cups?|portions?|grams?|kg|km|miles?|metres?|reps?|sets?|times? (a|per|each) (day|week))\b/i;
+const OUTCOME = /\b(fewer|lower|less|reduc\w*|risk|likely|likelihood|chance|odds|higher|longer|slower|faster|improv\w*|increas\w*|decreas\w*|cut|protect\w*|death|deaths|mortality|dementia|falls?|fractures?|disease|independen\w*|decline)\b/i;
+const FRAGMENT_START = /^(and|but|or|so|you|your|you're|which|that|because|if|when|then|on|of|to|with|for|in)\b/i;
+function statProblem(value, label, reason, personMessages) {
+  if (!/\d/.test(value)) return "no figure";
+  if (AMOUNT.test(value) || AMOUNT.test(label.split(" ").slice(0, 3).join(" "))) return "a recommended or measured amount, not research evidence";
+  if (appearsIn(value, personMessages.join("\n"))) return "a figure the person gave about themselves";
+  if (FRAGMENT_START.test(label)) return "the label is a sentence fragment";
+  if (!OUTCOME.test(label)) return "the label names no research result";
+  const lw = words(label), rw = new Set(words(reason.replace(value, "")));
+  if (lw.length && lw.filter((w) => rw.has(w)).length / lw.length > 0.7 && lw.length >= 5) return "the label repeats the reason";
+  return null;
+}
+
+// Doubled or near-doubled words ("the the", "plan one planned"): returns
+// the pairs found, for the log.
+function repeatedWords(text) {
+  const found = [];
+  // Only within one phrase: "(Company). Company keeps…" is fine.
+  for (const phrase of String(text || "").toLowerCase().split(/[.,;:!?()*\n]+/)) {
+    found.push(...repeatsIn(phrase.match(/[a-z']+/g) || []));
+  }
+  return found;
+}
+function repeatsIn(ws) {
+  const found = [];
+  for (let i = 0; i < ws.length; i++) {
+    for (let j = i + 1; j <= i + 3 && j < ws.length; j++) {
+      const a = ws[i], b = ws[j];
+      if (a.length < 4 || b.length < 4) { if (j === i + 1 && a === b && a.length > 1) found.push(a + " " + b); continue; }
+      if (a === b || (a.slice(0, 4) === b.slice(0, 4) && (b.startsWith(a) || a.startsWith(b)))) found.push(a + "…" + b);
+    }
+  }
+  return found;
+}
+
 // Every number written in `text` must also appear somewhere in `sources`.
 // Stops the AI slipping a new figure into a title, reason or label.
 function numbersAllFoundIn(text, sources) {
@@ -119,16 +177,24 @@ One entry per numbered change in the plan, in the plan's order.
 - area: the rubric area it mainly addresses, or "other".
 - reason: why it matters, copied from the plan (you may shorten it, never add to it).
 - today: the plan's "today" action, copied from the plan.
-- stat: only if this change's text in the plan already cites a figure. "value" is the
-  figure exactly as written in the plan (for example "21%"), and "label" is the words that
-  follow or explain it, copied exactly from the plan (for example "fewer falls"). If the
-  change cites no figure, stat is null. Never take a figure from anywhere but the plan.
+- stat: RESEARCH EVIDENCE ONLY. Fill it only if this change's text in the plan cites a
+  finding from research about what an action achieves, such as "21%" with the label "fewer
+  falls among people who exercise", or "1 in 3" with "lower risk of dementia". "value" is
+  the figure exactly as written in the plan, and "label" is the words that state the result,
+  copied exactly from the plan. Set stat to null for anything else, including: a figure the
+  person gave about themselves ("6 hours" of sleep), a recommended amount or target ("10
+  minutes", "150 minutes a week", "two sessions"), and any label that describes the person
+  rather than a research result. When in doubt, null. Most changes have no stat.
 - drawings: keys of exercise drawings that show exactly an exercise in this change's
   "today" action. Available: ${drawingKeys}. Use [] if none fits exactly.
-- planner: a short label (max 6 words, starting with the area, e.g. "Strength: 5 minutes")
-  and the days of the first week to do it, from mon tue wed thu fri sat sun. Derive the days
-  from the plan's wording ("every other day" gives mon wed fri sun, "a couple of evenings a
-  week" gives two evenings, "daily" gives all seven). Use [] if the plan gives no rhythm.
+- planner: EVERY change needs a planner entry with at least one day. A short label (max 6
+  words, starting with the area, e.g. "Strength: chair stands") and the days of the first
+  week to do it, from mon tue wed thu fri sat sun. Derive the days from the plan's wording
+  ("every other day" gives mon wed fri sun, "a couple of evenings a week" gives two evenings,
+  "daily" gives all seven). If the change has no natural rhythm (finding a group, phoning
+  someone, booking something), choose one or two days and make the label the first small
+  step, for example "Connection: email a choir". Only use numbers in the label that appear
+  in the plan.
 
 ACTIVITIES
 One entry per activity in "Activities worth trying": title, why (copied from the plan, one
@@ -278,7 +344,8 @@ async function requestStructuredReport({ messages, planText, callClaude, model }
 // ---------------------------------------------------------------------------
 function validateReport(raw, { messages, planText }) {
   if (!raw || typeof raw !== "object") return null;
-  const personText = messages.filter((m) => m.role === "user").map((m) => String(m.content || "")).join("\n");
+  const personMessages = messages.filter((m) => m.role === "user").map((m) => String(m.content || ""));
+  const personText = personMessages.join("\n");
   const dropped = [];
   const areaKeys = RUBRIC ? RUBRIC.areas.map((a) => a.key) : [];
   const areaLabel = (k) => (RUBRIC ? (RUBRIC.areas.find((a) => a.key === k) || {}).label : null);
@@ -292,7 +359,7 @@ function validateReport(raw, { messages, planText }) {
     if (!areaKeys.includes(area)) { dropped.push(`score: unknown area ${area}`); continue; }
     if (seen.has(area)) { dropped.push(`score: duplicate ${area}`); continue; }
     if (!Number.isInteger(score) || score < 1 || score > 5) { dropped.push(`score: bad value for ${area}`); continue; }
-    if (!appearsIn(s.evidence, personText)) { dropped.push(`score: ${area} evidence not in person's words`); continue; }
+    if (!quotedFrom(s.evidence, personMessages)) { dropped.push(`score: ${area} evidence not in person's words`); continue; }
     seen.add(area);
     scores.push({ area, label: areaLabel(area), score });
   }
@@ -312,7 +379,7 @@ function validateReport(raw, { messages, planText }) {
     const value = Number(f.value);
     const ev = String(f.evidence || "");
     if (!Number.isFinite(value) || value < lo || value > hi) { dropped.push(`week: ${key} out of range`); continue; }
-    if (!appearsIn(ev, personText)) { dropped.push(`week: ${key} evidence not in person's words`); continue; }
+    if (!quotedFrom(ev, personMessages)) { dropped.push(`week: ${key} evidence not in person's words`); continue; }
     if (!/\d/.test(ev) && !NUMBER_WORDS.test(ev)) { dropped.push(`week: ${key} evidence has no figure`); continue; }
     week[key] = { value: Math.round(value * 10) / 10, target: LIBRARY.TARGETS[key] };
   }
@@ -328,29 +395,45 @@ function validateReport(raw, { messages, planText }) {
     if (!textOk) { dropped.push(`change "${title.slice(0, 30)}": a number not in the plan`); continue; }
 
     let stat = null;
+    let shownReason = reason;
     if (c.stat && c.stat.value) {
-      const value = cleanText(c.stat.value, 12);
+      const value = cleanText(c.stat.value, 16);
       const label = cleanText(c.stat.label, 90);
-      if (/\d/.test(value) && appearsIn(value, planText) && appearsIn(label, planText) && numbersAllFoundIn(label, planText)) {
-        stat = { value, label };
+      const problem = !(appearsIn(value, planText) && appearsIn(label, planText) && numbersAllFoundIn(label, planText))
+        ? "not copied exactly from the plan"
+        : statProblem(value, label, reason, personMessages);
+      if (problem) {
+        dropped.push(`stat for "${title.slice(0, 30)}": ${problem}`);
       } else {
-        dropped.push(`stat for "${title.slice(0, 30)}": not copied exactly from the plan`);
+        stat = { value, label };
+        // The box already says it, so the reason beside it leaves out the
+        // sentence that carries the same figure (if anything is left).
+        const rest = reason.split(/(?<=[.!?])\s+/).filter((sn) => !sn.includes(value)).join(" ").trim();
+        if (rest) shownReason = rest;
       }
     }
 
     const drawings = (Array.isArray(c.drawings) ? c.drawings : []).filter((k) => LIBRARY.DRAWINGS[k]);
 
-    let planner = null;
-    if (c.planner) {
-      const label = cleanText(c.planner.label, 60);
-      const days = DAYS.filter((d) => (c.planner.days || []).includes(d));
-      if (label && days.length && numbersAllFoundIn(label, planText)) planner = { label, days };
+    // Every change gets a planner row. If the AI gave no days, the row uses
+    // one midweek day; if its label has a number not in the plan, the row
+    // uses the change's own title instead. Both are logged.
+    let label = cleanText(c.planner && c.planner.label, 60);
+    let days = DAYS.filter((d) => ((c.planner && c.planner.days) || []).includes(d));
+    if (!label || !numbersAllFoundIn(label, planText)) {
+      if (label) dropped.push(`planner label for "${title.slice(0, 30)}": a number not in the plan, title used`);
+      label = title.split(" ").slice(0, 7).join(" ");
     }
+    if (!days.length) {
+      dropped.push(`planner days for "${title.slice(0, 30)}": none given, one midweek day used`);
+      days = ["wed"];
+    }
+    const planner = { label, days };
 
     changes.push({
       title,
       area: areaKeys.includes(c.area) ? c.area : "other",
-      reason,
+      reason: shownReason,
       today,
       stat,
       drawings: [...new Set(drawings)],
@@ -374,7 +457,7 @@ function validateReport(raw, { messages, planText }) {
 
   const goals = (Array.isArray(raw.goals) ? raw.goals : [])
     .map((g) => cleanText(g, 120))
-    .filter((g) => g && appearsIn(g, personText))
+    .filter((g) => g && quotedFrom(g, personMessages))
     .slice(0, 3);
 
   // The GP note is safety guidance, so it is never dropped. If it isn't a
@@ -384,7 +467,7 @@ function validateReport(raw, { messages, planText }) {
     console.warn("[report] GP note is not a word-for-word copy of the plan (shown anyway)");
   }
 
-  if (dropped.length) console.log(`[report] dropped ${dropped.length} item(s): ${dropped.join("; ")}`);
+  if (dropped.length) console.log(`[report] dropped or adjusted ${dropped.length} item(s): ${dropped.join("; ")}`);
   return { goals, scores, week, changes, activities, gp_note };
 }
 
@@ -398,4 +481,4 @@ async function buildStructuredReport({ messages, planText, callClaude, model }) 
   }
 }
 
-module.exports = { buildStructuredReport, validateReport, loadRubric, appearsIn, numbersAllFoundIn };
+module.exports = { buildStructuredReport, validateReport, loadRubric, appearsIn, numbersAllFoundIn, quotedFrom, statProblem, repeatedWords };

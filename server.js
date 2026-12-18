@@ -19,7 +19,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { Pool } = require("pg");
 const { Resend } = require("resend");
-const { buildStructuredReport } = require("./report");
+const { buildStructuredReport, repeatedWords } = require("./report");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -120,6 +120,7 @@ async function ensureFollowupsTable() {
 // ---------------------------------------------------------------------------
 const PINECONE_API_KEY = process.env.PINECONE_API_KEY;
 const PINECONE_ASSISTANT_NAME = process.env.PINECONE_ASSISTANT_NAME || "healthy-ageing-companion";
+let pineconeGone = false;
 const PINECONE_CONTEXT_URL = `https://prod-1-data.ke.pinecone.io/assistant/chat/${PINECONE_ASSISTANT_NAME}/context`;
 
 const FALLBACK_KNOWLEDGE_BASE = `
@@ -163,6 +164,7 @@ async function getLibraryContext(query, previousAssistantText) {
     const fromPostgres = await getPostgresLibraryContext(String(query), previousAssistantText || "");
     if (fromPostgres) return fromPostgres;
   }
+  if (pineconeGone) return FALLBACK_KNOWLEDGE_BASE;
   if (!PINECONE_API_KEY || !query || !String(query).trim()) {
     console.log("[library] no API key or empty query — using FALLBACK sample, not the real library");
     return FALLBACK_KNOWLEDGE_BASE;
@@ -183,6 +185,13 @@ async function getLibraryContext(query, previousAssistantText) {
     });
     clearTimeout(timeout);
 
+    if (pcRes.status === 404) {
+      // The Pinecone library no longer exists. Stop asking until the app
+      // restarts, rather than adding a wasted call to every reply.
+      pineconeGone = true;
+      console.error("[library] Pinecone says the library does not exist; not asking it again until restart");
+      return FALLBACK_KNOWLEDGE_BASE;
+    }
     if (!pcRes.ok) {
       console.error(
         "[library] Pinecone lookup failed, falling back to sample:",
@@ -333,11 +342,11 @@ async function buildSearchTerms(userText, assistantText) {
 // the person's own words, matched word by word, so that something still
 // comes back when the phrases find nothing. At most two passages per
 // document, so one long paper can't crowd out the rest.
-async function searchLibraryInPostgres(terms, looseText) {
+async function searchLibraryInPostgres(terms, looseText, timeoutMs = 12000) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    await client.query("SET LOCAL statement_timeout = 6000");
+    await client.query(`SET LOCAL statement_timeout = ${Math.round(Number(timeoutMs) || 12000)}`);
     const phraseList = (terms || []).filter(Boolean);
     const { rows } = await client.query(
       `
@@ -421,8 +430,22 @@ async function getPostgresLibraryContext(userText, assistantText) {
   if (!pool || libraryChunkCount === 0) return null;
   try {
     const terms = await buildSearchTerms(userText, assistantText);
-    let rows = await searchLibraryInPostgres(terms, userText);
-    if (rows.length === 0 && terms) rows = await searchLibraryInPostgres(null, userText);
+    const started = Date.now();
+    let rows;
+    try {
+      // Was 6 seconds, which the search of 45,000+ passages sometimes
+      // missed, so the reply fell back to the small sample.
+      rows = await searchLibraryInPostgres(terms, userText, 12000);
+    } catch (err) {
+      if (!/statement timeout/i.test(String(err.message || err))) throw err;
+      // Too slow: try once more with a simpler search (the three most
+      // specific terms only) before giving up on the real library.
+      console.warn(`[library] search ran out of time after ${Date.now() - started}ms; retrying with a simpler search`);
+      const fewer = (terms || []).slice(0, 3);
+      rows = await searchLibraryInPostgres(fewer.length ? fewer : null, userText.slice(0, 200), 8000);
+    }
+    if (rows.length === 0 && terms) rows = await searchLibraryInPostgres(null, userText, 8000);
+    console.log(`[library] search took ${Date.now() - started}ms`);
     if (rows.length === 0) {
       console.log("[library] Postgres search found nothing for this turn");
       return null;
@@ -896,7 +919,10 @@ USPSTF, WHO, or similarly authoritative sources). Most plans will check out fine
 change what's actually wrong or out of date.
 
 If you find something outdated or incorrect, correct it in place so the sentence reads
-naturally to the person the plan is for. Do not add a note about what changed, and never
+naturally to the person the plan is for. Replace whole phrases, never single words inside a
+phrase, and reread every sentence you change: it must not repeat a word or leave half of
+the old wording behind (for example "plan one planned snack plate" is wrong). Leave every
+sentence you are not correcting exactly as it was. Do not add a note about what changed, and never
 mention "the draft", the checking process or what the text said before: the reader only
 ever sees the finished plan. If everything checks out, return the plan
 exactly as given. Do not add new advice, activities or sections beyond what's needed to
@@ -960,6 +986,16 @@ async function verifyPlanAgainstCurrentGuidance(planText) {
       console.error("Sense-check reply had no <verified_plan> markers — keeping original plan");
       return planText;
     }
+    // Repeated words ("plan one planned"): if the check added any the
+    // original didn't have, keep the original wording, which was readable.
+    // Only the repeated pair is logged, never the plan itself.
+    const before = repeatedWords(planText), after = repeatedWords(verified);
+    const added = after.filter((p) => !before.includes(p));
+    if (added.length) {
+      console.warn(`[sense-check] its rewrite added repeated words (${added.join(", ")}); keeping the original plan`);
+      return planText;
+    }
+    if (after.length) console.warn(`[sense-check] plan contains repeated words: ${after.join(", ")}`);
     return verified;
   } catch (err) {
     console.error("Sense-check error:", err);
