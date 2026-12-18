@@ -40,6 +40,9 @@ http.createServer((req, res) => {
       let text, searches = 0;
       if (answered < p.answers.length) {
         text = answered === 0 ? `Hello ${name}. This is general guidance, not medical advice. How active are you in a normal week?` : "Thank you. Tell me a bit more?";
+      } else if (!hasSearch && /plan now/i.test(JSON.stringify(body.messages.slice(-1)))) {
+        // Planted fault from 18 December: promises to search, then stops.
+        text = "Of course. I'll look up some real choirs near you first.";
       } else if (!hasSearch && p.planWithoutSearch) {
         text = p.planWithoutSearch;
       } else {
