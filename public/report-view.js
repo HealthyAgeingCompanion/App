@@ -220,7 +220,7 @@
   // The GP line usually follows this section without a heading of its own;
   // it is taken out here because it has its own panel below.
   function placesSection(planMarkdown, gpNote, renderMarkdown) {
-    const m = planMarkdown.match(/###\s*Places near you[^\n]*\n([\s\S]*?)(?=\n#{2,3}\s|$)/i);
+    const m = planMarkdown.match(/#{2,3}\s*Places near you[^\n]*\n([\s\S]*?)(?=\n#{1,3}\s|$)/i);
     if (!m) return "";
     let md = m[1];
     if (typeof marked !== "undefined" && marked.lexer) {
