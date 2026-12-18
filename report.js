@@ -93,7 +93,8 @@ function structuringSystemPrompt() {
     .join(", ");
   return `
 You turn a finished healthy-ageing plan into structured data for a visual report.
-You are given the whole conversation and the final plan. You never add advice, and you
+You are given the whole conversation and the final plan. Reply ONLY by calling the
+plan_report tool, once, with no text before or after it. You never add advice, and you
 never produce a number of your own. Everything you return is checked by code, and anything
 that does not match the conversation or the plan word for word is thrown away.
 
@@ -246,8 +247,10 @@ async function requestStructuredReport({ messages, planText, callClaude, model }
     model,
     max_tokens: 4096,
     system: structuringSystemPrompt(),
+    // The model the app uses does not allow the AI to be forced to use a
+    // tool, so it is asked to in the prompt instead, and a JSON reply in
+    // plain text is accepted too (see below).
     tools: [REPORT_TOOL],
-    tool_choice: { type: "tool", name: "plan_report" },
     messages: [
       {
         role: "user",
@@ -259,7 +262,14 @@ async function requestStructuredReport({ messages, planText, callClaude, model }
   };
   const data = await callClaude(body);
   const block = (data.content || []).find((b) => b.type === "tool_use" && b.name === "plan_report");
-  return block ? block.input : null;
+  if (block) return block.input;
+  const text = (data.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+  const m = text.match(/\{[\s\S]*\}/);
+  if (m) {
+    try { return JSON.parse(m[0]); } catch (_) {}
+  }
+  console.warn("[report] the AI did not return the report data");
+  return null;
 }
 
 // ---------------------------------------------------------------------------

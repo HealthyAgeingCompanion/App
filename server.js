@@ -836,7 +836,10 @@ function textOf(data) {
   return (data.content || [])
     .filter((block) => block.type === "text")
     .map((block) => block.text)
-    .join("");
+    .join("")
+    // A heading glued to the end of the words before it ("...now.## Your
+    // plan") shows as plain text. Put it back on a line of its own.
+    .replace(/([^\n])(?=#{2,3} [A-Z])/g, "$1\n\n");
 }
 
 // Extremely blunt server-side safety net. This is a backstop, not the whole
