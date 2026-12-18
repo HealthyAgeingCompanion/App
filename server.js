@@ -342,12 +342,26 @@ async function buildSearchTerms(userText, assistantText) {
 // the person's own words, matched word by word, so that something still
 // comes back when the phrases find nothing. At most two passages per
 // document, so one long paper can't crowd out the rest.
+// Words that describe the whole library (it is all about ageing and health),
+// so a search phrase made only of them matches most of the 45,000+ passages,
+// is slow to score and doesn't help pick the right ones.
+const TOO_GENERAL = new Set(("healthy health ageing aging age aged older old adult adults people person elderly " +
+  "later life lives living well wellbeing being longevity years year senior seniors " +
+  "interview introduction baseline assessment self reported general overall").split(" "));
+function specificTerms(terms) {
+  const kept = (terms || []).filter((t) => {
+    const ws = String(t).toLowerCase().match(/[a-z]+/g) || [];
+    return ws.some((w) => !TOO_GENERAL.has(w) && !/^\d+$/.test(w));
+  });
+  return kept.length ? kept : null;
+}
+
 async function searchLibraryInPostgres(terms, looseText, timeoutMs = 12000) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     await client.query(`SET LOCAL statement_timeout = ${Math.round(Number(timeoutMs) || 12000)}`);
-    const phraseList = (terms || []).filter(Boolean);
+    const phraseList = (specificTerms(terms) || []).filter(Boolean);
     const { rows } = await client.query(
       `
       WITH strict_q AS (
@@ -369,8 +383,9 @@ async function searchLibraryInPostgres(terms, looseText, timeoutMs = 12000) {
       -- keeps the search quick on a small database even for common words.
       cand AS (
         SELECT c.id, (SELECT count(*) FROM unnest(q.qs) AS x WHERE c.tsv @@ x) AS matched
-        FROM library_chunks c, q
-        WHERE c.tsv @@ q.anyq
+        -- Safety cap: score at most 5,000 matching passages, so one broad
+        -- word can never make the search run out of time.
+        FROM (SELECT lc.id, lc.tsv FROM library_chunks lc, q WHERE lc.tsv @@ q.anyq LIMIT 5000) c, q
         ORDER BY matched DESC, ts_rank(c.tsv, q.anyq, 32) DESC
         LIMIT 400
       ),
@@ -1055,6 +1070,16 @@ app.post("/api/chat", async (req, res) => {
     // Only hand the model the ability to search once the interview has run
     // long enough that it should be moving into the plan — see the constant
     // above for why.
+    if (messages.length < WEB_SEARCH_UNLOCK_AT_MESSAGE_COUNT) {
+      // Without this, someone who asks for their plan early got "I'll look
+      // up some groups near you first" followed by nothing, because the AI
+      // had no search tool yet. If the plan arrives now, the app rewrites
+      // that turn with search switched on (see LOCAL SEARCH FIX below).
+      requestBody.system +=
+        "\n\nWeb search is not available in this turn. If the person asks for their plan now, " +
+        "write the whole plan straight away, in the usual format, without saying you will search " +
+        "first. The app will look up local places for it.";
+    }
     if (messages.length >= WEB_SEARCH_UNLOCK_AT_MESSAGE_COUNT) {
       requestBody.tools = [WEB_SEARCH_TOOL];
     }
@@ -1077,7 +1102,13 @@ app.post("/api/chat", async (req, res) => {
     // fell back to a generic list. When that happens, write that same turn
     // again, once, with search switched on.
     const searchWasAvailable = Boolean(requestBody.tools);
-    if (reply.includes("## Your plan") && !searchWasAvailable) {
+    // Also catch a reply that says it will search or put the plan together
+    // but stops there (no plan, no search tool): write that turn again with
+    // search on, so the person gets their plan.
+    const promisedButStopped = !searchWasAvailable && !reply.includes("## Your plan") &&
+      /\b(look(ing)? up|search(ing)? for|put (your|the) plan together|find (some )?(real|local))\b/i.test(reply);
+    if (promisedButStopped) console.log("[search] reply promised a search or plan but had no search tool; rewriting it with search");
+    if ((reply.includes("## Your plan") || promisedButStopped) && !searchWasAvailable) {
       console.log("[search] plan arrived before search was switched on; rewriting it with search");
       try {
         data = await callClaude({ ...requestBody, tools: [WEB_SEARCH_TOOL] });
