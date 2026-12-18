@@ -509,7 +509,10 @@
     document.documentElement.classList.add("embedded");
     let lastHeight = 0;
     const sendHeight = () => {
-      const h = Math.ceil(document.documentElement.scrollHeight);
+      // The app's own content, plus 2px so a fraction of a pixel can never
+      // bring back a scrollbar. (Measuring the whole page instead can only
+      // ever grow, because a page is never shorter than its frame.)
+      const h = Math.ceil(document.querySelector(".wrap").getBoundingClientRect().height) + 2;
       if (h !== lastHeight) { lastHeight = h; tellParent({ type: "hac-height", height: h }); }
     };
     if ("ResizeObserver" in window) new ResizeObserver(sendHeight).observe(document.body);
