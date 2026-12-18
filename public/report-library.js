@@ -16,12 +16,10 @@
       bowls: ["hac-bowls.jpg", "An older man rolling a bowl on a bowling green while his partner watches"],
       yoga: ["hac-yoga.jpg", "Three older people doing yoga stretches on mats, one holding a chair for balance"],
       cycling: ["hac-cycling.jpg", "An older couple in helmets cycling along a canal towpath"],
-      volunteering: ["hac-volunteering.jpg", "Two older volunteers in aprons sorting food and book donations"],
+      volunteering: ["hac-volunteering.jpg", "Two older volunteers in aprons passing a box of tins across a donations table"],
       strength_class: ["hac-strength-class.jpg", "Three older people in an exercise class: one squatting over a chair, one lifting hand weights, one seated pulling an exercise band"],
-      walking_football: ["hac-walking-football.jpg", "Three older people playing walking football on a grass pitch"],
-      // Only offered to the AI once the file is in public/images (the server
-      // checks at start-up), so a missing picture never shows as broken.
-      walking_group: ["hac-walking-group.jpg", "A group of older people out walking together in the countryside"],
+      walking_football: ["hac-walking-football.jpg", "Three older people playing walking football on a grass pitch in front of a goal"],
+      walking_group: ["hac-walking-group.jpg", "Three older walkers with rucksacks on a country path beside a footpath signpost"],
     },
 
     // key: [title, one-line description with no numbers in it]
