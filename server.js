@@ -19,6 +19,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { Pool } = require("pg");
 const { Resend } = require("resend");
+const { buildStructuredReport } = require("./report");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -28,6 +29,8 @@ const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.ANTHROPIC_API_KEY;
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5";
 const APP_NAME = "The Healthy Ageing Companion";
+// Only changed for testing, to point the app at a stand-in AI service.
+const ANTHROPIC_BASE_URL = (process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/$/, "");
 
 // ---------------------------------------------------------------------------
 // Follow-up storage (Postgres) and email (Resend) — both optional. If either
@@ -275,7 +278,7 @@ async function buildSearchTerms(userText, assistantText) {
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
-    const r = await fetch("https://api.anthropic.com/v1/messages", {
+    const r = await fetch(`${ANTHROPIC_BASE_URL}/v1/messages`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -803,6 +806,39 @@ const MAX_SEARCHES_PER_REQUEST = 4;
 // forcing a stop, rather than cutting off right at it.
 const FORCE_PLAN_AT_MESSAGE_COUNT = 34;
 
+const WEB_SEARCH_TOOL = {
+  type: "web_search_20250305",
+  name: "web_search",
+  max_uses: MAX_SEARCHES_PER_REQUEST,
+};
+
+// One call to the Claude API. Throws on an error reply.
+async function callClaude(body) {
+  const r = await fetch(`${ANTHROPIC_BASE_URL}/v1/messages`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-api-key": API_KEY,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(`status ${r.status}: ${(await r.text()).slice(0, 500)}`);
+  const data = await r.json();
+  if (data.stop_reason === "max_tokens") console.warn("[chat] a reply hit the max_tokens limit and was cut short");
+  return data;
+}
+
+// The visible text of a reply. Joined with no separator: when web search
+// is used the reply arrives as many small text pieces, and a line break
+// between them split sentences mid-way on screen.
+function textOf(data) {
+  return (data.content || [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("");
+}
+
 // Extremely blunt server-side safety net. This is a backstop, not the whole
 // guardrail — the system prompt above carries the real instruction. If any
 // of these show up in what the tester just typed, we short-circuit and never
@@ -875,7 +911,7 @@ sees it, so it has to go inside your own thinking, never in the visible reply:
 async function verifyPlanAgainstCurrentGuidance(planText) {
   if (!API_KEY) return planText;
   try {
-    const verifyRes = await fetch("https://api.anthropic.com/v1/messages", {
+    const verifyRes = await fetch(`${ANTHROPIC_BASE_URL}/v1/messages`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -981,41 +1017,40 @@ app.post("/api/chat", async (req, res) => {
     // long enough that it should be moving into the plan — see the constant
     // above for why.
     if (messages.length >= WEB_SEARCH_UNLOCK_AT_MESSAGE_COUNT) {
-      requestBody.tools = [
-        {
-          type: "web_search_20250305",
-          name: "web_search",
-          max_uses: MAX_SEARCHES_PER_REQUEST,
-        },
-      ];
+      requestBody.tools = [WEB_SEARCH_TOOL];
     }
 
-    const anthropicRes = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": API_KEY,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify(requestBody),
-    });
-
-    if (!anthropicRes.ok) {
-      const errText = await anthropicRes.text();
-      console.error("Anthropic API error:", anthropicRes.status, errText);
+    let data;
+    try {
+      data = await callClaude(requestBody);
+    } catch (err) {
+      console.error("Anthropic API error:", err.message || err);
       return res
         .status(502)
         .json({ error: "The AI service returned an error. Please try again in a moment." });
     }
+    let reply = textOf(data);
 
-    const data = await anthropicRes.json();
-    let reply = (data.content || [])
-      .filter((block) => block.type === "text")
-      .map((block) => block.text)
-      // No separator, for the same reason as in the sense check above.
-      .join("");
-    if (data.stop_reason === "max_tokens") {
-      console.warn("[chat] reply hit the max_tokens limit and was cut short");
+    // LOCAL SEARCH FIX. Web search only switches on once the conversation is
+    // long (see WEB_SEARCH_UNLOCK_AT_MESSAGE_COUNT). Someone who answers
+    // everything in one or two long messages gets their plan before then,
+    // so the plan was written with no way to search and "Places near you"
+    // fell back to a generic list. When that happens, write that same turn
+    // again, once, with search switched on.
+    const searchWasAvailable = Boolean(requestBody.tools);
+    if (reply.includes("## Your plan") && !searchWasAvailable) {
+      console.log("[search] plan arrived before search was switched on; rewriting it with search");
+      try {
+        data = await callClaude({ ...requestBody, tools: [WEB_SEARCH_TOOL] });
+        reply = textOf(data);
+      } catch (err) {
+        console.error("[search] rewrite with search failed, keeping the first plan:", err.message || err);
+      }
+    }
+    if (reply.includes("## Your plan")) {
+      const searches = (data.usage && data.usage.server_tool_use && data.usage.server_tool_use.web_search_requests) || 0;
+      if (searches === 0) console.warn("[search] plan written WITHOUT any local web search");
+      else console.log(`[search] plan written after ${searches} local web search(es)`);
     }
 
     // Sense check: only the final plan makes specific, checkable claims
@@ -1023,11 +1058,23 @@ app.post("/api/chat", async (req, res) => {
     // turn that produces "## Your plan" — not every reply. See
     // verifyPlanAgainstCurrentGuidance below. Any failure here just returns
     // the original plan unchecked rather than breaking the reply.
+    // Visual report: only for the plan, and only after the fact-check, so
+    // any figure the report quotes matches the corrected wording exactly.
+    // If anything goes wrong, report is null and the page shows the plain
+    // text plan as before. Nothing here is stored.
+    let report = null;
     if (reply.includes("## Your plan")) {
       reply = await verifyPlanAgainstCurrentGuidance(reply);
+      const planText = reply.slice(reply.indexOf("## Your plan"));
+      report = await buildStructuredReport({
+        messages: [...messages, { role: "assistant", content: reply }],
+        planText,
+        callClaude,
+        model: MODEL,
+      });
     }
 
-    res.json({ reply, redFlag: false });
+    res.json({ reply, redFlag: false, report });
   } catch (err) {
     console.error("Unexpected error in /api/chat:", err);
     res.status(500).json({ error: "Something went wrong on the server. Please try again." });
